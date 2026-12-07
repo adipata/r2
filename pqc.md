@@ -1,6 +1,6 @@
 # r2 — plan for post-quantum algorithms (ML-KEM, ML-DSA, SLH-DSA, HSS, XMSS)
 
-Status: **plan only, nothing built** · Date: 2026-12-05 · Base: `main` at f0c66fe (v0.2.5)
+Status: **plan accepted 2026-12-07 (Q9 and Q19 open), nothing built** · Date: 2026-12-05 · Base: `main` at f0c66fe (v0.2.5)
 · Supersedes the 2026-11-17 Doc "r2 PQC integration plan" (Luna-focused, 17 questions),
 whose findings are carried over here.
 
@@ -17,7 +17,9 @@ This plan adds the five PKCS#11 3.2 post-quantum families to r2, on both provide
 The requirement that shapes the plan: **the memory provider supports all five**, not only
 the PKCS#11 provider. Section 5 picks the Rust crates for that.
 
-Nothing here is decided until Adrian answers §10. Every recommendation is marked as one.
+Adrian accepted the recommendations of §10 on 2026-12-07, except Q9 and Q19, which wait
+on his tests on the real Luna. Where the text below says "recommendation", read it as
+decided unless it depends on Q9 or Q19.
 
 ---
 
@@ -240,7 +242,7 @@ Open: which mechanisms Adrian's partition lists for SLH-DSA and XMSS (§10, Q19)
 - Every crate is checked against NIST ACVP vectors in r2's own tests (§8), not only the
   crate's.
 
-Adrian decides this in Q15–Q16.
+Accepted by Adrian (Q15–Q16).
 
 ### 5.4 Formats in memory
 
@@ -354,7 +356,7 @@ decap <private-key> <ciphertext> [--label l] [--template path]
   implementations (spec §4.5 change).
 - PKCS#11: standard `C_EncapsulateKey`/`C_DecapsulateKey` through cryptoki first; on Luna,
   fall back to `CA_EncapsulateKey`/`CA_DecapsulateKey` when the standard functions are
-  missing (Q10). The fallback is a new audited unsafe site in `r2-pkcs11` (spec §4.1.3).
+  missing (Q9, open). The fallback is a new audited unsafe site in `r2-pkcs11` (spec §4.1.3).
 - Memory: `ml-kem` `encapsulate`/`decapsulate`; the 32-byte secret becomes a memory secret
   key (`Zeroizing`).
 - An optional `--raw` on memory `encap` to print the shared secret (diagnostics) is **not**
@@ -451,14 +453,15 @@ The stateful guard rails (§6.6) land in PR 5 and are reused by PR 6.
 
 ---
 
-## 10. Open questions
+## 10. Decisions and open questions
 
-Answer by number; "OK" accepts the recommendation. Questions from the 2026-11-17 plan are
+**Decided 2026-12-07:** Adrian accepted the recommendation for every question except Q9
+and Q19, which stay open until he has tested on the real Luna. Questions from the 2026-11-17 plan are
 marked (was Qn). Its Q1 (scope), Q11 (Luna HSS types, now from the Luna guide), Q15
 (memory provider, now required for all five) and Q17 (wait for PR #11, merged) are settled
 and dropped.
 
-| # | Question | Recommendation |
+| # | Question | Decision (the accepted recommendation) |
 |---|---|---|
 | 1 | Phase order: recognise → ML-DSA → ML-KEM → SLH-DSA → HSS → XMSS → certificates? | Yes. ML-DSA and ML-KEM first because your Luna has them. |
 | 2 | Each phase on both providers in one PR, or memory first for everything, then PKCS#11? | Both in one PR: memory is the CI-tested reference for the PKCS#11 path. |
@@ -468,7 +471,7 @@ and dropped.
 | 6 | External μ: accept a ready μ, the message (r2 computes μ), or both; built in rather than a custom mechanism (was Q6, Q7)? | Both inputs. Built in, advertised only when the token lists 0x80000175; memory always. |
 | 7 | ML-KEM: dedicated `encap`/`decap` commands (was Q8)? | Yes. Encapsulation creates a key, like `unwrap`/`derive`. |
 | 8 | Default type of the encapsulated key (was Q9)? | AES-256, not extractable, editable in the template editor; generic secret allowed. |
-| 9 | Luna ML-KEM: add the `CA_EncapsulateKey`/`CA_DecapsulateKey` fallback, a new unsafe site (was Q10)? | Yes, loaded by symbol only when the standard functions are missing. Could you check whether client 10.9.5 hands out a 3.2 interface through `C_GetInterface`? Then the fallback may be unnecessary. |
+| 9 | Luna ML-KEM: add the `CA_EncapsulateKey`/`CA_DecapsulateKey` fallback, a new unsafe site (was Q10)? | **Open: Adrian tests on the Luna.** Recommendation: yes, loaded by symbol only when the standard functions are missing. Could you check whether client 10.9.5 hands out a 3.2 interface through `C_GetInterface`? Then the fallback may be unnecessary. |
 | 10 | Refuse copy, transfer, export and wrap of HSS/XMSS private keys on every provider, with no override (was Q12)? | Yes. Copying state is the one way an operator can break these schemes. |
 | 11 | Memory HSS/XMSS keys die at exit. Allow them anyway (testing, cross-checks), and cap the tree size at generation (e.g. total height ≤ 20)? | Allow, with a one-line notice at generation that the key is session-only; cap total height at 20 in memory, no cap on PKCS#11. |
 | 12 | Print signatures left after every HSS/XMSS signature (was Q13)? | Yes, one line, also in `key info`; warn below 1% of the total or under 100. |
@@ -478,7 +481,7 @@ and dropped.
 | 16 | Stateful crates: `hbs-lms` (2024 alpha, full HSS) and `pq-xmss` (new, unaudited), or wait / write HSS over RustCrypto `lms-signature`? | Use `hbs-lms` and `pq-xmss`, pinned, with r2's own vector tests. Memory stateful keys are session-only, so the exposure is small. |
 | 17 | Real PQC token in CI: build SoftHSMv2 `main` at a pinned commit, add kryoptic, or neither until a SoftHSM release? | SoftHSM `main` pinned, in a separate CI job, from PR 2 on. |
 | 18 | Restrict generation to SP 800-208-approved HBS sets (XMSS SHA2-256/192 and SHAKE256, no RFC 8391 SHA-512/SHAKE128 sets)? | Yes for generate; verify accepts every RFC set. |
-| 19 | Does your Luna list SLH-DSA or XMSS mechanisms? Please send `partition showmechanism` output (or the `mechanisms` command output from r2) | Without it, the PKCS#11 paths for SLH-DSA and XMSS are built to the 3.2 spec and tested only on SoftHSM (SLH-DSA) and FakeBackend (XMSS). |
+| 19 | Does your Luna list SLH-DSA or XMSS mechanisms? Please send `partition showmechanism` output (or the `mechanisms` command output from r2) | **Open: Adrian tests on the Luna.** Without it, the PKCS#11 paths for SLH-DSA and XMSS are built to the 3.2 spec and tested only on SoftHSM (SLH-DSA) and FakeBackend (XMSS). |
 | 20 | Should `keys` show the parameter set in the existing size/curve column (`ML-DSA-65`, `ML-KEM-768`, `SLH-DSA-SHA2-128s`, `HSS L2 H10/W8`, `XMSS-SHA2_10_256`) (was Q3)? | Yes, no new column. |
 
 ---
