@@ -351,15 +351,19 @@ fn a_public_key_without_a_known_parameter_set_does_not_export() {
 #[test]
 fn private_keys_do_not_export() {
     let (backend, provider) = logged_in();
-    ml_dsa_pair(&backend);
+    backend.plant_object(
+        0,
+        private("kem", CKK_ML_KEM, vec![(CKA_PARAMETER_SET, ul(2))]),
+        b"seed",
+    );
     hss_pair(&backend);
     let err = provider
-        .export_key(&find(&provider, "sig", KeyClass::Private))
+        .export_key(&find(&provider, "kem", KeyClass::Private))
         .unwrap_err();
     assert_eq!(err.kind, ErrorKind::UnsupportedOperation);
     assert_eq!(
         err.message,
-        "ml-dsa keys are not supported for private key export yet"
+        "ml-kem keys are not supported for private key export yet"
     );
     let err = provider
         .export_key(&find(&provider, "fw", KeyClass::Private))
@@ -376,11 +380,20 @@ fn every_other_verb_refuses_post_quantum_keys() {
     let (backend, provider) = logged_in();
     ml_dsa_pair(&backend);
     let private = find(&provider, "sig", KeyClass::Private);
+    // ML-DSA keys sign and verify (pqc.md PR 2), with the ML-DSA mechanisms only
     let err = provider
         .sign(&private, &mech("HMAC", vec![]), b"x")
         .unwrap_err();
     assert_eq!(err.kind, ErrorKind::UnsupportedOperation);
-    assert_eq!(err.message, "ml-dsa keys are not supported for sign yet");
+    assert_eq!(
+        err.message,
+        "mechanism HMAC cannot be used with an ml-dsa key"
+    );
+    let err = provider
+        .derive(&private, &mech("ECDH", vec![]))
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::UnsupportedOperation);
+    assert_eq!(err.message, "ml-dsa keys are not supported for derive yet");
     assert!(
         err.hint
             .unwrap()

@@ -18,6 +18,7 @@
 
 mod engine;
 mod material;
+mod pq;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -37,6 +38,7 @@ use r2_core::der::{ecdsa_der_to_rs, ecdsa_rs_to_der};
 use r2_core::error::{ConsoleError, Result};
 use r2_core::keys::{Curve, KeyAlgorithm, KeyClass, KeyInfo, KeyMaterial, KeyRef};
 use r2_core::params::{Params, param_choice, param_int};
+use r2_core::pqc;
 use r2_core::template::{AttrValue, KeyTemplate};
 use r2_core::text::py_repr;
 use r2_core::x509info;
@@ -51,11 +53,13 @@ use zeroize::Zeroizing;
 
 use crate::engine::Oaep;
 use crate::material::{Parsed, Payload};
+use crate::pq::{PqPrivate, PqPublic};
 
 const AES_CIPHER_MECHS: [&str; 4] = ["AES-ECB", "AES-CBC", "AES-CTR", "AES-GCM"];
 const RSA_CIPHER_MECHS: [&str; 3] = ["RSA-OAEP", "RSA-PKCS1", "RSA-RAW"];
 const MAC_MECHS: [&str; 3] = ["AES-CMAC", "AES-GMAC", "HMAC"];
 const RSA_SIGN_MECHS: [&str; 3] = ["RSA-PKCS1", "RSA-PSS", "RSA-RAW"];
+const ML_DSA_MECHS: [&str; 3] = ["ML-DSA", "HASH-ML-DSA", "ML-DSA-EXTMU"];
 const WRAP_MECHS: [&str; 7] = [
     "AES-KEY-WRAP",
     "AES-KEY-WRAP-PAD",
@@ -178,7 +182,9 @@ impl MemoryProvider {
         template: Option<&KeyTemplate>,
     ) -> Result<KeyInfo> {
         let (exportable, mut attributes) = material::policy(template, parsed.key_class);
-        if let Payload::Certificate { der, .. } = &parsed.payload {
+        if let Payload::Certificate { der, .. } | Payload::PqCertificate { der, .. } =
+            &parsed.payload
+        {
             attributes = x509info::memory_cert_attributes(der)?;
         }
         let info = KeyInfo {
@@ -190,7 +196,7 @@ impl MemoryProvider {
             exportable,
             attributes,
             handle: None,
-            param_set: None,
+            param_set: parsed.payload.param_set(),
         };
         self.keys.borrow_mut().push(Stored {
             info: info.clone(),
@@ -324,6 +330,27 @@ impl MemoryProvider {
 
     fn rsa_private(&self, key: &KeyInfo, verb: &str) -> Result<PKey<Private>> {
         self.private_of(key, verb, &[Id::RSA], "an RSA")
+    }
+
+    /// The ML-DSA private key of `key` (spec §5.22).
+    fn ml_dsa_private(&self, key: &KeyInfo, verb: &str) -> Result<PqPrivate> {
+        Self::raise_for_certificate(key, verb)?;
+        match self.record(key)?.payload {
+            Payload::PqPrivate(private) => Ok(private),
+            _ => Err(ConsoleError::unsupported(format!(
+                "{verb} requires an ML-DSA private key"
+            ))),
+        }
+    }
+
+    /// §4.3 resolution for ML-DSA: CERTIFICATE → its embedded public key; PUBLIC → itself.
+    fn ml_dsa_public(&self, key: &KeyInfo, verb: &str) -> Result<PqPublic> {
+        match self.record(key)?.payload {
+            Payload::PqPublic(public) | Payload::PqCertificate { public, .. } => Ok(public),
+            _ => Err(ConsoleError::unsupported(format!(
+                "{verb} requires an ML-DSA public key or certificate"
+            ))),
+        }
     }
 
     // -- wrap/unwrap helpers -----------------------------------------------------------
@@ -791,6 +818,46 @@ impl Provider for MemoryProvider {
                 };
                 self.store(parsed, label, key_id, request.template.as_ref())
             }
+            KeyAlgorithm::MlDsa => {
+                let set = request
+                    .param_set
+                    .as_ref()
+                    .filter(|set| set.algorithm() == KeyAlgorithm::MlDsa)
+                    .ok_or_else(|| {
+                        ConsoleError::param(
+                            "an ML-DSA parameter set is required for ml-dsa",
+                            "param_set",
+                        )
+                    })?;
+                let private = pq::generate(set)?;
+                let public = private.public();
+                self.ensure_identity_free(label, key_id, &[KeyClass::Private, KeyClass::Public])?;
+                let private_info = self.store(
+                    Parsed {
+                        algorithm,
+                        key_class: KeyClass::Private,
+                        curve: None,
+                        size_bits: None,
+                        payload: Payload::PqPrivate(private),
+                    },
+                    label,
+                    key_id,
+                    request.template.as_ref(),
+                )?;
+                self.store(
+                    Parsed {
+                        algorithm,
+                        key_class: KeyClass::Public,
+                        curve: None,
+                        size_bits: None,
+                        payload: Payload::PqPublic(public),
+                    },
+                    label,
+                    key_id,
+                    request.public_template.as_ref(),
+                )?;
+                Ok(private_info)
+            }
             pq if pq.is_post_quantum() => Err(r2_core::pqc::unsupported(pq, "generation")),
             KeyAlgorithm::None | KeyAlgorithm::Other => Err(ConsoleError::param(
                 format!("cannot generate {} keys", algorithm.as_str()),
@@ -1013,6 +1080,12 @@ impl Provider for MemoryProvider {
             })?;
             return ecdsa_der_to_rs(&der, ec_width(&private));
         }
+        if ML_DSA_MECHS.contains(&name) {
+            let private = self.ml_dsa_private(key, "sign")?;
+            let hedge = pqc::hedge_param(params)?;
+            let mu = pqc::ml_dsa_invocation_mu(name, params, &private.public_raw, data)?;
+            return pq::sign_mu(&private, &mu, hedge != pqc::Hedge::Deterministic);
+        }
         if name == "EDDSA" {
             let private =
                 self.private_of(key, "sign", &[Id::ED25519, Id::ED448], "an Ed25519/Ed448")?;
@@ -1041,6 +1114,11 @@ impl Provider for MemoryProvider {
         if MAC_MECHS.contains(&name) {
             let secret = self.mac_secret(key, "verify", name)?;
             return engine::mac_verify(&secret, name, params, data, signature);
+        }
+        if ML_DSA_MECHS.contains(&name) {
+            let public = self.ml_dsa_public(key, "verify")?;
+            let mu = pqc::ml_dsa_invocation_mu(name, params, &public.raw, data)?;
+            return pq::verify_mu(&public, &mu, signature);
         }
         match name {
             "RSA-PKCS1" => {

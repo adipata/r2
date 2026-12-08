@@ -1,6 +1,6 @@
 # r2 — plan for post-quantum algorithms (ML-KEM, ML-DSA, SLH-DSA, HSS, XMSS)
 
-Status: **plan accepted 2026-12-07 (all questions answered by 2026-12-08), nothing built** · Date: 2026-12-05 · Base: `main` at f0c66fe (v0.2.5)
+Status: **plan accepted 2026-12-07 (all questions answered by 2026-12-08); PR 1 and PR 2 built** · Date: 2026-12-05 · Base: `main` at f0c66fe (v0.2.5)
 · Supersedes the 2026-11-17 Doc "r2 PQC integration plan" (Luna-focused, 17 questions),
 whose findings are carried over here.
 
@@ -470,8 +470,18 @@ keys on the Luna readable.
 The stateful guard rails (§6.6) land in PR 5 and are reused by PR 6.
 
 **Status.** PR 1 is implemented (2026-12-08; behaviour in spec §5.21, deviation D38). It
-covers PKCS#11 only: the memory provider gets each algorithm with its own PR. PRs 2 to 7
-are not started.
+covers PKCS#11 only: the memory provider gets each algorithm with its own PR.
+
+PR 2 (ML-DSA) is implemented (2026-12-08; spec §5.22, deviation D39), on both providers.
+Beyond the row above it also imports ML-DSA private keys into PKCS#11 tokens (a seed-only
+PKCS#8 is expanded first, which is why `r2-core` also uses the `ml-dsa` crate) and exports
+private keys a token reveals. The SoftHSM `main` CI job of Q17 exists (`softhsm-pqc`) and
+runs the ML-DSA tests only. Left for later: password-protected PKCS#8 of ML-DSA keys,
+`copy` / wrap / `export --kek` of ML-DSA keys, and ML-DSA in CSRs and certificates (PR 7).
+`hash-ml-dsa` and `ml-dsa-extmu` on PKCS#11 are untested on a real token: SoftHSM `main`
+implements `CKM_ML_DSA` only, so they wait for a try on the Luna.
+
+PRs 3 to 7 are not started.
 
 ---
 

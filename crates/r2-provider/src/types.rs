@@ -1,7 +1,7 @@
 // Provider-boundary data types (spec §4.5.1, R3).
 use std::fmt;
 
-use r2_core::keys::{Curve, KeyAlgorithm, KeyClass, KeyInfo, ParsedRef};
+use r2_core::keys::{Curve, KeyAlgorithm, KeyClass, KeyInfo, ParamSet, ParsedRef};
 use r2_core::params::{ParamStruct, Params};
 use r2_core::template::KeyTemplate;
 use zeroize::Zeroizing;
@@ -200,6 +200,8 @@ pub struct GenerateRequest {
     pub template: Option<KeyTemplate>,
     /// PUBLIC half of a keypair.
     pub public_template: Option<KeyTemplate>,
+    /// Parameter set of a post-quantum key pair (§5.22); None for classical algorithms.
+    pub param_set: Option<ParamSet>,
 }
 impl GenerateRequest {
     pub fn new(algorithm: KeyAlgorithm, label: impl Into<String>) -> Self {
@@ -211,6 +213,7 @@ impl GenerateRequest {
             key_id: None,
             template: None,
             public_template: None,
+            param_set: None,
         }
     }
 }

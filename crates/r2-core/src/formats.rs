@@ -38,6 +38,21 @@ pub fn private_key_bytes(
     encoding: Encoding,
     password: Option<&SecretString>,
 ) -> Result<Zeroizing<Vec<u8>>> {
+    if let Some(key) = crate::pqc::parse_private_pkcs8(pkcs8_der)? {
+        // a post-quantum key never goes through OpenSSL (pqc.rs): the PKCS#8 itself,
+        // PEM-wrapped on request. Password encryption of these keys is not built yet.
+        if password.is_some() {
+            return Err(ConsoleError::unsupported(format!(
+                "password-protected export of {} private keys is not supported yet",
+                key.param_set.algorithm().as_str()
+            ))
+            .with_hint("export without --password"));
+        }
+        return Ok(match encoding {
+            Encoding::Der => Zeroizing::new(pkcs8_der.to_vec()),
+            Encoding::Pem => Zeroizing::new(crate::x509build::pem_encode(pkcs8_der, "PRIVATE KEY")),
+        });
+    }
     let key = load_private_der(pkcs8_der).map_err(|err| {
         let detail = match err {
             PrivateLoadError::Encrypted => {
@@ -133,6 +148,9 @@ pub fn cert_spki(cert_der: &[u8]) -> Result<Vec<u8>> {
 }
 /// SPKI derived in software from an unencrypted PKCS#8 (errors as private_key_bytes).
 pub fn pkcs8_public_spki(pkcs8_der: &[u8]) -> Result<Vec<u8>> {
+    if let Some(key) = crate::pqc::parse_private_pkcs8(pkcs8_der)? {
+        return crate::pqc::ml_dsa_private_public_spki(&key);
+    }
     let key = load_private_der(pkcs8_der).map_err(|err| {
         let detail = match err {
             PrivateLoadError::Encrypted => {

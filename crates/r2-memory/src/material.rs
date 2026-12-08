@@ -12,13 +12,15 @@ use openssl::nid::Nid;
 use openssl::pkey::{HasPublic, Id, PKey, PKeyRef, Private, Public};
 use r2_core::error::{ConsoleError, Result};
 use r2_core::formats::{self, Encoding};
-use r2_core::keys::{Curve, KeyAlgorithm, KeyClass, KeyMaterial};
+use r2_core::keys::{Curve, KeyAlgorithm, KeyClass, KeyMaterial, ParamSet};
+use r2_core::pqc;
 use r2_core::template::{AttrValue, KeyTemplate};
 use r2_core::text::py_repr;
 use r2_core::x509info::{self, Classifier};
 use zeroize::Zeroizing;
 
 use crate::ossl_reason;
+use crate::pq::{self, PqPrivate, PqPublic};
 
 /// One stored object's material: exactly one payload kind (c2 `_StoredKey`).
 ///
@@ -30,7 +32,30 @@ pub(crate) enum Payload {
     Secret(Zeroizing<Vec<u8>>),
     Private(PKey<Private>),
     Public(PKey<Public>),
-    Certificate { der: Vec<u8>, public: PKey<Public> },
+    Certificate {
+        der: Vec<u8>,
+        public: PKey<Public>,
+    },
+    /// ML-DSA keys (spec §5.22): never OpenSSL objects.
+    PqPrivate(PqPrivate),
+    PqPublic(PqPublic),
+    PqCertificate {
+        der: Vec<u8>,
+        public: PqPublic,
+    },
+}
+
+impl Payload {
+    /// The parameter set of a post-quantum payload.
+    pub(crate) fn param_set(&self) -> Option<ParamSet> {
+        match self {
+            Payload::PqPrivate(key) => Some(key.set.clone()),
+            Payload::PqPublic(key) | Payload::PqCertificate { public: key, .. } => {
+                Some(key.set.clone())
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Canonical bytes parsed into OpenSSL objects + derived metadata (c2 `_ParsedMaterial`).
@@ -76,8 +101,11 @@ fn check_declared(declared: KeyAlgorithm, parsed: KeyAlgorithm) -> Result<()> {
 
 /// Parse canonical §4.3 bytes; KeyParse on anything non-canonical (c2 `_parse_material`).
 pub(crate) fn parse_material(material: &KeyMaterial) -> Result<Parsed> {
+    if material.algorithm == KeyAlgorithm::MlDsa {
+        return parse_ml_dsa(material);
+    }
     if material.algorithm.is_post_quantum() {
-        return Err(r2_core::pqc::unsupported(material.algorithm, "import"));
+        return Err(pqc::unsupported(material.algorithm, "import"));
     }
     let data: &[u8] = &material.data;
     match material.key_class {
@@ -168,6 +196,68 @@ pub(crate) fn parse_material(material: &KeyMaterial) -> Result<Parsed> {
             })
         }
     }
+}
+
+/// ML-DSA material (spec §5.22): PRIVATE = PKCS#8 (RFC 9881), PUBLIC = SubjectPublicKeyInfo,
+/// CERTIFICATE = X.509 DER carrying an ML-DSA key.
+fn parse_ml_dsa(material: &KeyMaterial) -> Result<Parsed> {
+    let data: &[u8] = &material.data;
+    let public_of = |spki: &[u8]| -> Result<PqPublic> {
+        let key = pqc::parse_public_spki(spki)
+            .filter(|key| key.algorithm == KeyAlgorithm::MlDsa)
+            .ok_or_else(|| {
+                ConsoleError::key_parse(
+                    "cannot parse ML-DSA public key material (SubjectPublicKeyInfo DER)",
+                )
+            })?;
+        let set = key.param_set.ok_or_else(|| {
+            ConsoleError::key_parse("the ML-DSA public key names no parameter set")
+        })?;
+        pq::import_public(&set, &key.raw)
+    };
+    let payload = match material.key_class {
+        KeyClass::Private => {
+            let parsed = pqc::parse_private_pkcs8(data)?.ok_or_else(|| {
+                ConsoleError::key_parse(
+                    "cannot parse ML-DSA private key material (unencrypted PKCS#8 DER)",
+                )
+            })?;
+            Payload::PqPrivate(pq::import_private(&parsed)?)
+        }
+        KeyClass::Public => Payload::PqPublic(public_of(data)?),
+        KeyClass::Certificate => {
+            let facts =
+                x509info::cert_facts(data, Classifier::KeyParse).map_err(|err| {
+                    match err
+                        .message
+                        .strip_prefix("certificate is not valid DER X.509: ")
+                    {
+                        Some(detail) => ConsoleError::key_parse(format!(
+                            "cannot parse certificate material (X.509 DER): {detail}"
+                        )),
+                        None => err,
+                    }
+                })?;
+            check_declared(material.algorithm, facts.algorithm)?;
+            Payload::PqCertificate {
+                der: data.to_vec(),
+                public: public_of(&facts.spki_der)?,
+            }
+        }
+        other => {
+            return Err(ConsoleError::key_parse(format!(
+                "ml-dsa material cannot be a {} object",
+                other.as_str()
+            )));
+        }
+    };
+    Ok(Parsed {
+        algorithm: KeyAlgorithm::MlDsa,
+        key_class: material.key_class,
+        curve: None,
+        size_bits: None,
+        payload,
+    })
 }
 
 fn parse_secret(algorithm: KeyAlgorithm, data: &[u8]) -> Result<Parsed> {
@@ -308,7 +398,14 @@ pub(crate) fn canonical_bytes(payload: &Payload) -> Result<Zeroizing<Vec<u8>>> {
         Payload::Secret(bytes) => Ok(bytes.clone()),
         Payload::Private(pkey) => pkey.private_key_to_pkcs8().map(Zeroizing::new),
         Payload::Public(pkey) => pkey.public_key_to_der().map(Zeroizing::new),
-        Payload::Certificate { der, .. } => Ok(Zeroizing::new(der.clone())),
+        Payload::Certificate { der, .. } | Payload::PqCertificate { der, .. } => {
+            Ok(Zeroizing::new(der.clone()))
+        }
+        Payload::PqPrivate(key) => return key.pkcs8(),
+        Payload::PqPublic(key) => {
+            return pqc::public_spki(KeyAlgorithm::MlDsa, Some(&key.set), &key.raw)
+                .map(Zeroizing::new);
+        }
     }
     .map_err(|err| ConsoleError::crypto(format!("key serialization failed: {}", ossl_reason(&err))))
 }

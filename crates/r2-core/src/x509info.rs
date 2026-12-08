@@ -53,9 +53,7 @@ pub enum Classifier {
 /// "certificate contains an invalid public key: {detail}".
 pub fn cert_facts(cert_der: &[u8], classifier: Classifier) -> Result<CertFacts> {
     let cert = load_certificate(cert_der).map_err(invalid_cert)?;
-    if classifier == Classifier::Pkcs11
-        && let Some(key) = pqc::parse_public_spki(cert.spki)
-    {
+    if let Some(key) = pqc::parse_public_spki(cert.spki) {
         return Ok(CertFacts {
             algorithm: key.algorithm,
             curve: None,

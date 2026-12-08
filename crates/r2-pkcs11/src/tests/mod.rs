@@ -26,6 +26,7 @@ mod wrap_kek;
 // r2 addition (§5.19)
 mod key_cache;
 // pqc.md PR 1
+mod ml_dsa;
 mod pqc;
 
 pub(crate) const USER_PIN: &str = "1234";

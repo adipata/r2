@@ -72,6 +72,7 @@ pub(crate) mod cka {
         CERTIFICATE_CATEGORY = CKA_CERTIFICATE_CATEGORY,
         PUBLIC_KEY_INFO = CKA_PUBLIC_KEY_INFO,
         PARAMETER_SET = CKA_PARAMETER_SET,
+        SEED = CKA_SEED,
         HSS_LEVELS = CKA_HSS_LEVELS,
         HSS_LMS_TYPE = CKA_HSS_LMS_TYPE,
         HSS_LMOTS_TYPE = CKA_HSS_LMOTS_TYPE,
@@ -272,9 +273,72 @@ pub(crate) fn material_attrs(material: &KeyMaterial) -> Result<Vec<RawAttr>> {
                 (cka::SERIAL_NUMBER, bytes(&facts.serial_der)),
             ])
         }
+        KeyClass::Private if material.algorithm == KeyAlgorithm::MlDsa => {
+            ml_dsa_private_attrs(data)
+        }
+        KeyClass::Public if material.algorithm == KeyAlgorithm::MlDsa => ml_dsa_public_attrs(data),
         KeyClass::Private => private_material_attrs(data),
         KeyClass::Public => public_material_attrs(data),
     }
+}
+
+fn parameter_set_attr(set: &ParamSet) -> Result<RawAttr> {
+    let value = set.ckp().and_then(|ckp| ulong_bytes(ckp).ok());
+    value
+        .map(|value| (cka::PARAMETER_SET, Zeroizing::new(value)))
+        .ok_or_else(|| ConsoleError::param("the parameter set has no CKP value", "param_set"))
+}
+
+/// ML-DSA public key rows (PKCS#11 3.2 §6.67.2): CKA_PARAMETER_SET and the raw key as
+/// CKA_VALUE, from a SubjectPublicKeyInfo.
+fn ml_dsa_public_attrs(spki: &[u8]) -> Result<Vec<RawAttr>> {
+    let invalid = |detail: &str| {
+        ConsoleError::key_parse(format!(
+            "public key material is not an ML-DSA SubjectPublicKeyInfo: {detail}"
+        ))
+    };
+    let key = pqc::parse_public_spki(spki)
+        .filter(|key| key.algorithm == KeyAlgorithm::MlDsa)
+        .ok_or_else(|| invalid("not an ML-DSA key"))?;
+    let set = key
+        .param_set
+        .ok_or_else(|| invalid("no parameter set named"))?;
+    let (public_len, _, _) = pqc::ml_dsa_sizes(&set).ok_or_else(|| invalid("unknown set"))?;
+    if key.raw.len() != public_len {
+        return Err(invalid(&format!(
+            "an {} public key is {public_len} bytes (got {})",
+            set.name(),
+            key.raw.len()
+        )));
+    }
+    Ok(vec![
+        parameter_set_attr(&set)?,
+        (cka::VALUE, bytes(&key.raw)),
+    ])
+}
+
+/// ML-DSA private key rows from unencrypted PKCS#8 (RFC 9881): CKA_PARAMETER_SET, CKA_SEED
+/// when the file carries the seed, and CKA_VALUE, the expanded key PKCS#11 3.2 requires:
+/// the file's own, else expanded from the seed here (`pqc::ml_dsa_expand_seed`).
+fn ml_dsa_private_attrs(pkcs8: &[u8]) -> Result<Vec<RawAttr>> {
+    let key = pqc::parse_private_pkcs8(pkcs8)?
+        .ok_or_else(|| ConsoleError::key_parse("private key material is not ML-DSA PKCS#8 DER"))?;
+    let mut rows = vec![parameter_set_attr(&key.param_set)?];
+    if let Some(seed) = &key.seed {
+        rows.push((cka::SEED, bytes(seed)));
+    }
+    match (&key.expanded, &key.seed) {
+        (Some(expanded), _) => rows.push((cka::VALUE, bytes(expanded))),
+        (None, Some(seed)) => {
+            rows.push((cka::VALUE, pqc::ml_dsa_expand_seed(&key.param_set, seed)?))
+        }
+        (None, None) => {
+            return Err(ConsoleError::key_parse(
+                "private key material is not ML-DSA PKCS#8 DER: no key bytes",
+            ));
+        }
+    }
+    Ok(rows)
 }
 
 /// c2's `load_der_*_key` gate: the r2-core pyca port decides acceptance and the detail
@@ -1280,7 +1344,7 @@ impl Pkcs11Provider {
                 "material",
             ));
         }
-        if material.algorithm.is_post_quantum() {
+        if material.algorithm.is_post_quantum() && material.algorithm != KeyAlgorithm::MlDsa {
             return Err(pqc::unsupported(material.algorithm, "import"));
         }
         let material_rows = material_attrs(material)?;
@@ -1329,7 +1393,7 @@ impl Pkcs11Provider {
             None,
         )?;
         let algorithm = request.algorithm;
-        if algorithm.is_post_quantum() {
+        if algorithm.is_post_quantum() && algorithm != KeyAlgorithm::MlDsa {
             return Err(pqc::unsupported(algorithm, "generation"));
         }
         if matches!(algorithm, KeyAlgorithm::None | KeyAlgorithm::Other) {
@@ -1398,7 +1462,19 @@ impl Pkcs11Provider {
                 })
             });
         }
-        let public_extra: Vec<RawAttr> = if algorithm == KeyAlgorithm::Rsa {
+        let public_extra: Vec<RawAttr> = if algorithm == KeyAlgorithm::MlDsa {
+            let set = request
+                .param_set
+                .as_ref()
+                .filter(|set| set.algorithm() == KeyAlgorithm::MlDsa)
+                .ok_or_else(|| {
+                    ConsoleError::param(
+                        "an ML-DSA parameter set is required for ml-dsa",
+                        "param_set",
+                    )
+                })?;
+            vec![parameter_set_attr(set)?]
+        } else if algorithm == KeyAlgorithm::Rsa {
             let Some(size_bits) = request.size_bits else {
                 return Err(ConsoleError::param(
                     "size_bits is required for RSA",
@@ -1462,16 +1538,18 @@ impl Pkcs11Provider {
             KeyAlgorithm::Rsa => sys::CKM_RSA_PKCS_KEY_PAIR_GEN,
             KeyAlgorithm::Ec => sys::CKM_EC_KEY_PAIR_GEN,
             KeyAlgorithm::EcEdwards => sys::CKM_EC_EDWARDS_KEY_PAIR_GEN,
+            KeyAlgorithm::MlDsa => sys::CKM_ML_DSA_KEY_PAIR_GEN,
             _ => sys::CKM_EC_MONTGOMERY_KEY_PAIR_GEN,
         });
         tracing::info!(
             target: "r2::pkcs11",
-            "{}: generating {} keypair '{}' (size={:?} curve={:?})",
+            "{}: generating {} keypair '{}' (size={:?} curve={:?} set={:?})",
             self.provider_name(),
             algorithm.as_str(),
             label,
             request.size_bits,
-            request.curve.as_ref().map(Curve::as_str)
+            request.curve.as_ref().map(Curve::as_str),
+            request.param_set.as_ref().map(ParamSet::name)
         );
         // both halves checked up front — a collision never leaves a half-created pair
         self.op("keypair generation", || {
@@ -1510,7 +1588,10 @@ impl Pkcs11Provider {
 
     pub(crate) fn export_key_impl(&self, key: &KeyInfo) -> Result<KeyMaterial> {
         reject_other_type(key, "export")?;
-        if key.algorithm.is_post_quantum() && key.key_class == KeyClass::Private {
+        if key.algorithm.is_post_quantum()
+            && key.algorithm != KeyAlgorithm::MlDsa
+            && key.key_class == KeyClass::Private
+        {
             return Err(if key.algorithm.is_stateful() {
                 pqc::stateful_refusal(key.algorithm, "exported")
             } else {
@@ -1674,7 +1755,25 @@ impl Pkcs11Provider {
         Ok(Zeroizing::new(pkey.public_key_to_der().map_err(rebuild)?))
     }
 
+    /// PKCS#8 (RFC 9881) of an ML-DSA private key the token reveals: the `seed` form when
+    /// CKA_SEED is readable, else `expandedKey` from CKA_VALUE.
+    fn export_ml_dsa_private(&self, handle: u64, key: &KeyInfo) -> OResult<Zeroizing<Vec<u8>>> {
+        let display = key.key_ref.display();
+        let set = key.param_set.as_ref().ok_or_else(|| refused(&display))?;
+        if let Some(seed) = self.attr(handle, cka::SEED)?.filter(|v| !v.is_empty()) {
+            return Ok(pqc::private_pkcs8(set, Some(&seed), None)?);
+        }
+        let value = self
+            .attr(handle, cka::VALUE)?
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| refused(&display))?;
+        Ok(pqc::private_pkcs8(set, None, Some(&value))?)
+    }
+
     fn export_private(&self, handle: u64, key: &KeyInfo) -> OResult<Zeroizing<Vec<u8>>> {
+        if key.algorithm == KeyAlgorithm::MlDsa {
+            return self.export_ml_dsa_private(handle, key);
+        }
         let display = key.key_ref.display();
         let rebuild = |err: openssl::error::ErrorStack| {
             OpError::Console(ConsoleError::crypto(format!(
@@ -1782,10 +1881,13 @@ impl Pkcs11Provider {
             (cka::TOKEN, bool_bytes(false)),
             (cka::PRIVATE, bool_bytes(false)),
             (cka::LABEL, bytes(cert_key.key_ref.label.as_bytes())),
-            (cka::ENCRYPT, bool_bytes(true)),
             (cka::VERIFY, bool_bytes(true)),
-            (cka::WRAP, bool_bytes(true)),
         ];
+        if !facts.algorithm.is_post_quantum() {
+            // a signature-only key type would make these an inconsistent template
+            attrs.push((cka::ENCRYPT, bool_bytes(true)));
+            attrs.push((cka::WRAP, bool_bytes(true)));
+        }
         attrs.extend(rows);
         Ok((self.backend().create_object(&attrs)?, true))
     }
@@ -1849,8 +1951,10 @@ pub(crate) fn reject_non_key(key: &KeyInfo, verb: &str) -> Result<()> {
         ))
         .with_hint("data objects hold opaque bytes, not key material — export or copy them"));
     }
-    if key.algorithm.is_post_quantum() {
-        // recognised, not operated on yet (pqc.md PR 1)
+    if key.algorithm.is_post_quantum()
+        && !(key.algorithm == KeyAlgorithm::MlDsa && matches!(verb, "sign" | "verify"))
+    {
+        // recognised, not operated on yet (pqc.md PR 1); ML-DSA signs and verifies (PR 2)
         return Err(pqc::unsupported(key.algorithm, verb));
     }
     reject_other_type(key, verb)

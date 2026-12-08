@@ -33,6 +33,7 @@ der            = { version = "0.8.2", features = ["std", "pem", "oid"] }
 spki           = { version = "0.8.0", features = ["std", "pem"] }
 x509-cert      = { version = "0.3.0", features = ["std", "pem"] }
 const-oid      = { version = "0.10.2", features = ["db"] }
+ml-dsa         = { version = "=0.1.2", features = ["zeroize"] }   # r2-memory + r2_core::pqc seed expansion (spec §5.22); pkcs8 0.11 → der 0.8
 secrecy        = "0.10"             # cryptoki::types::AuthPin = secrecy 0.10 SecretString
 zeroize        = "1.8"
 indexmap       = "2"

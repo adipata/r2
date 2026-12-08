@@ -114,3 +114,9 @@ cache:
 # Every provider is protected unless its entry sets `protected: false`:
 #   providers.memory.protected, providers.pkcs11[].protected and, for the autodetected
 #   SoftHSM, softhsm.protected. There is no command-line or in-session override.
+
+# r2 addition (spec §5.22): ML-DSA keys have built-in PKCS#11 templates (private: CKA_TOKEN,
+# CKA_PRIVATE, CKA_SENSITIVE true, CKA_EXTRACTABLE false, CKA_SIGN true; public: CKA_TOKEN
+# true, CKA_PRIVATE false, CKA_VERIFY true). To change them, add a templates.pkcs11
+# section named ml_dsa_private or ml_dsa_public to your config; it replaces the built-in
+# rows whole.

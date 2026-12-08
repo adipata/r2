@@ -850,6 +850,24 @@ fn every_advertised_mechanism_round_trips() {
         );
         covered.insert(mechanism.mechanism.clone());
     }
+    // the ML-DSA signature mechanisms (r2 addition, spec §5.22)
+    let ml_dsa = provider
+        .generate_key(&r2_provider::GenerateRequest {
+            param_set: Some(r2_core::keys::ParamSet::MlDsa44),
+            ..r2_provider::GenerateRequest::new(KeyAlgorithm::MlDsa, "pq")
+        })
+        .unwrap();
+    let ml_dsa_public = public_half(&provider, "pq");
+    for name in ["ML-DSA", "HASH-ML-DSA", "ML-DSA-EXTMU"] {
+        let mechanism = mech(name, &[]);
+        let signature = provider.sign(&ml_dsa, &mechanism, b"payload").unwrap();
+        assert!(
+            provider
+                .verify(&ml_dsa_public, &mechanism, b"payload", &signature)
+                .unwrap()
+        );
+        covered.insert(name.to_owned());
+    }
     let advertised: std::collections::BTreeSet<String> = CANONICAL_MECHANISMS
         .iter()
         .map(|m| (*m).to_owned())

@@ -1,5 +1,6 @@
 //! Post-quantum key recognition (pqc.md PR 1): the key model additions, the parameter-set
 //! names, the SubjectPublicKeyInfo codec and the certificate facts of `Classifier::Pkcs11`.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 use r2_core::error::ErrorKind;
 use r2_core::formats::{self, Encoding};
 use r2_core::keys::{
@@ -352,4 +353,338 @@ fn a_token_certificate_with_a_post_quantum_key_is_classified() {
     assert_eq!(facts.subject_cn.as_deref(), Some("pq-ca"));
     assert_eq!(facts.serial_der, [0x02, 0x01, 0x05]);
     assert_eq!(formats::cert_spki(&cert).unwrap(), spki);
+}
+
+// ---------------------------------------------------------------------------------------
+// ML-DSA (pqc.md PR 2; spec §5.22): PKCS#8, key parsing, message preparation, parameters
+// ---------------------------------------------------------------------------------------
+
+mod ml_dsa {
+    use r2_core::error::ErrorKind;
+    use r2_core::formats::{self, Encoding};
+    use r2_core::keyparse::{KeyHint, parse_key_material};
+    use r2_core::keys::{KeyAlgorithm, KeyClass, ParamSet};
+    use r2_core::params::{ParamValue, Params};
+    use r2_core::pqc::{self, Hedge};
+    use r2_core::x509info::{Classifier, cert_facts};
+    use secrecy::SecretString;
+
+    const SETS: [(ParamSet, &str, usize, usize, usize); 3] = [
+        (ParamSet::MlDsa44, "ML-DSA-44", 1312, 2560, 2420),
+        (ParamSet::MlDsa65, "ML-DSA-65", 1952, 4032, 3309),
+        (ParamSet::MlDsa87, "ML-DSA-87", 2592, 4896, 4627),
+    ];
+
+    fn vector(name: &str) -> Vec<u8> {
+        let path = format!(
+            "{}/../r2-memory/tests/vectors/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::read(path).unwrap()
+    }
+
+    fn params(entries: &[(&str, ParamValue)]) -> Params {
+        entries
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), value.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn sizes_are_the_fips_204_table() {
+        for (set, _, public, private, signature) in SETS {
+            assert_eq!(pqc::ml_dsa_sizes(&set), Some((public, private, signature)));
+        }
+        assert_eq!(pqc::ml_dsa_sizes(&ParamSet::MlKem768), None);
+    }
+
+    #[test]
+    fn pkcs8_round_trips_in_its_three_forms() {
+        for (set, _, _, expanded_len, _) in SETS {
+            let seed = vec![0x5A; 32];
+            let expanded = vec![0xC3; expanded_len];
+            for (with_seed, with_expanded) in [(true, false), (false, true), (true, true)] {
+                let der = pqc::private_pkcs8(
+                    &set,
+                    with_seed.then_some(&seed[..]),
+                    with_expanded.then_some(&expanded[..]),
+                )
+                .unwrap();
+                let key = pqc::parse_private_pkcs8(&der).unwrap().unwrap();
+                assert_eq!(key.param_set, set);
+                assert_eq!(
+                    key.seed.as_ref().map(|s| s.to_vec()),
+                    with_seed.then(|| seed.clone())
+                );
+                assert_eq!(
+                    key.expanded.as_ref().map(|s| s.to_vec()),
+                    with_expanded.then(|| expanded.clone())
+                );
+                // key bytes never show in Debug output
+                let shown = format!("{key:?}");
+                assert!(!shown.contains("90") && !shown.contains("5a"), "{shown}");
+            }
+            // nothing to encode, wrong lengths, a set that is not ML-DSA
+            for (bad_seed, bad_expanded) in [
+                (None, None),
+                (Some(&seed[..31]), None),
+                (None, Some(&expanded[..10])),
+            ] {
+                let err = pqc::private_pkcs8(&set, bad_seed, bad_expanded).unwrap_err();
+                assert_eq!(err.kind, ErrorKind::Crypto, "{err:?}");
+                assert!(
+                    err.message
+                        .starts_with("cannot encode the ML-DSA private key: "),
+                    "{}",
+                    err.message
+                );
+            }
+        }
+        assert!(pqc::private_pkcs8(&ParamSet::MlKem512, Some(&[0; 32]), None).is_err());
+    }
+
+    #[test]
+    fn the_rfc_9881_seed_encoding_is_byte_exact() {
+        // RFC 9881 appendix C.1: seed 000102…1f under each OID, `seed [0] IMPLICIT`
+        let seed: Vec<u8> = (0u8..32).collect();
+        for (set, name, ..) in SETS {
+            let pem = vector(&format!("{name}-seed.priv"));
+            let material = parse_key_material(&pem, KeyHint::Auto, None)
+                .unwrap()
+                .remove(0);
+            assert_eq!(material.algorithm, KeyAlgorithm::MlDsa);
+            assert_eq!(material.key_class, KeyClass::Private);
+            assert_eq!(
+                material.data.to_vec(),
+                pqc::private_pkcs8(&set, Some(&seed), None)
+                    .unwrap()
+                    .to_vec()
+            );
+            // …and r2 writes the same PEM back
+            let written = formats::private_key_bytes(&material.data, Encoding::Pem, None).unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&written).trim_end(),
+                String::from_utf8_lossy(&pem).trim_end()
+            );
+            let der = formats::private_key_bytes(&material.data, Encoding::Der, None).unwrap();
+            assert_eq!(der.to_vec(), material.data.to_vec());
+            // the DER itself is sniffed too
+            let again = parse_key_material(&der, KeyHint::Auto, None)
+                .unwrap()
+                .remove(0);
+            assert_eq!(again.algorithm, KeyAlgorithm::MlDsa);
+            assert_eq!(again.key_class, KeyClass::Private);
+        }
+    }
+
+    #[test]
+    fn password_protected_export_is_refused() {
+        let der = pqc::private_pkcs8(&ParamSet::MlDsa44, Some(&[1; 32]), None).unwrap();
+        let password = SecretString::from("pw".to_owned());
+        let err = formats::private_key_bytes(&der, Encoding::Pem, Some(&password)).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::UnsupportedOperation);
+        assert_eq!(
+            err.message,
+            "password-protected export of ml-dsa private keys is not supported yet"
+        );
+    }
+
+    #[test]
+    fn public_keys_and_certificates_parse_from_their_files() {
+        for (set, name, public_len, ..) in SETS {
+            let public = parse_key_material(&vector(&format!("{name}.pub")), KeyHint::Auto, None)
+                .unwrap()
+                .remove(0);
+            assert_eq!(public.algorithm, KeyAlgorithm::MlDsa);
+            assert_eq!(public.key_class, KeyClass::Public);
+            let parsed = pqc::parse_public_spki(&public.data).unwrap();
+            assert_eq!(parsed.param_set, Some(set.clone()));
+            assert_eq!(parsed.raw.len(), public_len);
+
+            let cert = parse_key_material(&vector(&format!("{name}.crt")), KeyHint::Auto, None)
+                .unwrap()
+                .remove(0);
+            assert_eq!(cert.algorithm, KeyAlgorithm::MlDsa);
+            assert_eq!(cert.key_class, KeyClass::Certificate);
+            // every classifier recognises the certificate now, and its key is the .pub file
+            for classifier in [Classifier::Pkcs11, Classifier::KeyParse] {
+                let facts = cert_facts(&cert.data, classifier).unwrap();
+                assert_eq!(facts.algorithm, KeyAlgorithm::MlDsa);
+                assert_eq!(facts.param_set, Some(set.clone()));
+                assert_eq!(facts.spki_der, public.data.to_vec());
+            }
+        }
+    }
+
+    #[test]
+    fn a_hint_for_another_algorithm_is_a_mismatch() {
+        let pem = vector("ML-DSA-65-seed.priv");
+        let err = parse_key_material(&pem, KeyHint::Rsa, None).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::KeyParse);
+        assert_eq!(
+            err.message,
+            "parsed ml-dsa private material but hint is 'rsa'"
+        );
+    }
+
+    #[test]
+    fn malformed_private_keys_name_the_fault() {
+        let good = pqc::private_pkcs8(&ParamSet::MlDsa44, Some(&[1; 32]), None).unwrap();
+        // not ML-DSA at all: left to the classical parsers
+        assert!(pqc::parse_private_pkcs8(b"junk").unwrap().is_none());
+        assert!(pqc::parse_private_pkcs8(&[0x30, 0x00]).unwrap().is_none());
+        // an ML-DSA OID with a 31-byte seed
+        let mut short = good.to_vec();
+        let last = short.len() - 1;
+        short.truncate(last);
+        // fix up the three enclosing lengths (outer SEQUENCE, OCTET STRING, [0])
+        short[1] -= 1;
+        let octet = short.len() - 31 - 3;
+        short[octet] -= 1;
+        short[octet + 2] -= 1;
+        let err = pqc::parse_private_pkcs8(&short).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::KeyParse);
+        assert_eq!(
+            err.message,
+            "invalid ML-DSA private key: the seed must be 32 bytes"
+        );
+    }
+
+    #[test]
+    fn prehashes_have_the_fips_204_digest_lengths() {
+        let lengths = [28, 32, 48, 64, 28, 32, 48, 64, 32, 64];
+        for (hash, length) in pqc::PREHASHES.iter().zip(lengths) {
+            let digest = pqc::prehash(hash, b"abc").unwrap();
+            assert_eq!(digest.len(), length, "{hash}");
+            let (oid, oid_length) = pqc::prehash_oid(hash).unwrap();
+            assert_eq!(oid_length, length);
+            assert_eq!(oid.len(), 11, "{hash}: 06 09 + nine OID bytes");
+        }
+        assert!(pqc::prehash_oid("md5").is_none());
+        assert!(pqc::prehash("md5", b"abc").is_err());
+        // SHA-256("abc")
+        assert_eq!(
+            pqc::prehash("sha256", b"abc").unwrap()[..4],
+            [0xBA, 0x78, 0x16, 0xBF]
+        );
+        // SHAKE256("abc") at 512 bits starts 483366601360a877…
+        assert_eq!(
+            pqc::prehash("shake256", b"abc").unwrap()[..4],
+            [0x48, 0x33, 0x66, 0x60]
+        );
+    }
+
+    #[test]
+    fn mu_depends_on_every_input() {
+        let public = vec![7u8; 1312];
+        let base = pqc::ml_dsa_mu(&public, b"", b"m").unwrap();
+        assert_eq!(base.len(), pqc::MU_LEN);
+        assert_ne!(base, pqc::ml_dsa_mu(&public, b"c", b"m").unwrap());
+        assert_ne!(base, pqc::ml_dsa_mu(&public, b"", b"n").unwrap());
+        assert_ne!(base, pqc::ml_dsa_mu(&[8u8; 1312], b"", b"m").unwrap());
+        // pre-hash: domain separated from pure, and by hash
+        let hashed = pqc::hash_ml_dsa_mu(&public, b"", "sha256", b"m").unwrap();
+        assert_ne!(base, hashed);
+        assert_ne!(
+            hashed,
+            pqc::hash_ml_dsa_mu(&public, b"", "sha512", b"m").unwrap()
+        );
+        let digest = pqc::prehash("sha256", b"m").unwrap();
+        assert_eq!(
+            hashed,
+            pqc::hash_ml_dsa_mu_of_digest(&public, b"", "sha256", &digest).unwrap()
+        );
+        // a digest of the wrong length for its hash is refused
+        assert!(pqc::hash_ml_dsa_mu_of_digest(&public, b"", "sha256", &digest[..31]).is_err());
+        // the context limit
+        assert!(pqc::ml_dsa_mu(&public, &[0; 255], b"m").is_ok());
+        let err = pqc::ml_dsa_mu(&public, &[0; 256], b"m").unwrap_err();
+        assert!(matches!(err.kind, ErrorKind::Param { .. }));
+        assert_eq!(err.message, "context must be at most 255 bytes (got 256)");
+    }
+
+    #[test]
+    fn parameters_have_their_defaults_and_errors() {
+        let none = Params::new();
+        assert_eq!(pqc::hedge_param(&none).unwrap(), Hedge::Preferred);
+        assert_eq!(pqc::context_param(&none).unwrap(), b"");
+        assert_eq!(pqc::prehash_param(&none).unwrap(), "sha512");
+        assert!(!pqc::extmu_input_is_mu(&none).unwrap());
+        for (name, hedge, ckh) in [
+            ("preferred", Hedge::Preferred, 0),
+            ("required", Hedge::Required, 1),
+            ("deterministic", Hedge::Deterministic, 2),
+        ] {
+            let given = params(&[("hedge", ParamValue::Enum(name.into()))]);
+            assert_eq!(pqc::hedge_param(&given).unwrap(), hedge);
+            assert_eq!(hedge.ckh(), ckh);
+        }
+        assert!(pqc::hedge_param(&params(&[("hedge", ParamValue::Enum("x".into()))])).is_err());
+        let err = pqc::context_param(&params(&[("context", ParamValue::Int(1))])).unwrap_err();
+        assert_eq!(err.message, "parameter 'context' must be bytes");
+
+        let public = vec![7u8; 1312];
+        let mu = pqc::ml_dsa_mu(&public, b"c", b"m").unwrap();
+        let context = params(&[("context", ParamValue::Bytes(b"c".to_vec()))]);
+        assert_eq!(
+            pqc::ml_dsa_invocation_mu("ML-DSA", &context, &public, b"m").unwrap(),
+            mu
+        );
+        assert_eq!(
+            pqc::ml_dsa_invocation_mu("ML-DSA-EXTMU", &context, &public, b"m").unwrap(),
+            mu
+        );
+        let ready = params(&[("input", ParamValue::Enum("mu".into()))]);
+        assert_eq!(
+            pqc::ml_dsa_invocation_mu("ML-DSA-EXTMU", &ready, &public, &mu).unwrap(),
+            mu
+        );
+        let hashed = params(&[("hash", ParamValue::Enum("sha3-512".into()))]);
+        assert_eq!(
+            pqc::ml_dsa_invocation_mu("HASH-ML-DSA", &hashed, &public, b"m").unwrap(),
+            pqc::hash_ml_dsa_mu(&public, b"", "sha3-512", b"m").unwrap()
+        );
+        let err = pqc::ml_dsa_invocation_mu("ECDSA", &none, &public, b"m").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::UnsupportedOperation);
+        assert_eq!(err.message, "mechanism ECDSA is not an ML-DSA mechanism");
+    }
+}
+
+/// NIST ACVP keyGen: the expanded key of a seed (what a seed-only PKCS#8 becomes on a
+/// PKCS#11 token) is the published `sk`.
+#[test]
+fn ml_dsa_seed_expansion_matches_the_nist_known_answers() {
+    let path = format!(
+        "{}/../r2-memory/tests/vectors/ml_dsa_acvp.txt",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = std::fs::read_to_string(path).unwrap();
+    let unhex = |text: &str| -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let mut checked = 0;
+    for case in text
+        .split("\n\n")
+        .filter(|case| case.contains("kind=keygen"))
+    {
+        let field = |name: &str| {
+            case.lines()
+                .find_map(|line| line.strip_prefix(&format!("{name}=")))
+                .unwrap()
+        };
+        let set = match field("set") {
+            "ML-DSA-44" => ParamSet::MlDsa44,
+            "ML-DSA-65" => ParamSet::MlDsa65,
+            _ => ParamSet::MlDsa87,
+        };
+        let expanded = pqc::ml_dsa_expand_seed(&set, &unhex(field("seed"))).unwrap();
+        assert_eq!(expanded.to_vec(), unhex(field("sk")), "{}", field("set"));
+        checked += 1;
+    }
+    assert_eq!(checked, 3);
+    assert!(pqc::ml_dsa_expand_seed(&ParamSet::MlDsa44, &[0; 31]).is_err());
+    assert!(pqc::ml_dsa_expand_seed(&ParamSet::MlKem768, &[0; 32]).is_err());
 }

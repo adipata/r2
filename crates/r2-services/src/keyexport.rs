@@ -170,7 +170,7 @@ pub fn export_bytes(
             KeyClass::Private if key.algorithm.is_stateful() => {
                 return Err(pqc::stateful_refusal(key.algorithm, "exported"));
             }
-            KeyClass::Private => {
+            KeyClass::Private if key.algorithm != KeyAlgorithm::MlDsa => {
                 return Err(pqc::unsupported(key.algorithm, "private key export"));
             }
             KeyClass::Public if fmt == "raw" => {

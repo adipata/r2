@@ -365,6 +365,54 @@ fn with_mechanism<R>(spec: &MechSpec, f: impl FnOnce(&Mechanism<'_>) -> BResult<
                 f(&Mechanism::VendorDefined(mechanism))
             }
         }
+        MechSpec::SignContext {
+            ckm,
+            hedge,
+            context,
+        } => {
+            let context_copy = context.clone();
+            let (context_ptr, context_len) = context_pointer(&context_copy)?;
+            let params = sys::CK_SIGN_ADDITIONAL_CONTEXT {
+                hedgeVariant: param_ulong(*hedge)?,
+                pContext: context_ptr,
+                ulContextLen: context_len,
+            };
+            let mechanism = VendorDefinedMechanism::new(mech_type(*ckm)?, Some(&params));
+            let result = f(&Mechanism::VendorDefined(mechanism));
+            drop(context_copy);
+            result
+        }
+        MechSpec::HashSignContext {
+            ckm,
+            hedge,
+            context,
+            hash_ckm,
+        } => {
+            let context_copy = context.clone();
+            let (context_ptr, context_len) = context_pointer(&context_copy)?;
+            let params = sys::CK_HASH_SIGN_ADDITIONAL_CONTEXT {
+                hedgeVariant: param_ulong(*hedge)?,
+                pContext: context_ptr,
+                ulContextLen: context_len,
+                hash: param_ulong(*hash_ckm)?,
+            };
+            let mechanism = VendorDefinedMechanism::new(mech_type(*ckm)?, Some(&params));
+            let result = f(&Mechanism::VendorDefined(mechanism));
+            drop(context_copy);
+            result
+        }
+    }
+}
+
+/// (pContext, ulContextLen) of a signature context: NULL and 0 when it is empty.
+fn context_pointer(context: &[u8]) -> BResult<(*mut sys::CK_BYTE, sys::CK_ULONG)> {
+    if context.is_empty() {
+        Ok((std::ptr::null_mut(), 0))
+    } else {
+        Ok((
+            context.as_ptr() as *mut sys::CK_BYTE,
+            len_ulong(context.len())?,
+        ))
     }
 }
 

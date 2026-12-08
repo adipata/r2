@@ -290,8 +290,38 @@ impl TemplatesSection {
                     value.clone(),
                 ));
             }
+        } else {
+            for (name, value) in builtin_template(class_key) {
+                attrs.push(TemplateAttr::new(
+                    *name,
+                    AttrKind::Bool,
+                    AttrValue::Bool(*value),
+                ));
+            }
         }
         Ok(KeyTemplate::new(attrs))
+    }
+}
+
+/// Built-in rows of the class keys `defaults.yaml` has no section for (spec §5.22; a
+/// `templates.pkcs11.<class key>` section in the operator's config replaces them whole).
+/// The same secure defaults as the classical sections: a token object, private key
+/// sensitive and not extractable, signing only.
+fn builtin_template(class_key: &str) -> &'static [(&'static str, bool)] {
+    match class_key {
+        "ml_dsa_private" => &[
+            ("CKA_TOKEN", true),
+            ("CKA_PRIVATE", true),
+            ("CKA_SENSITIVE", true),
+            ("CKA_EXTRACTABLE", false),
+            ("CKA_SIGN", true),
+        ],
+        "ml_dsa_public" => &[
+            ("CKA_TOKEN", true),
+            ("CKA_PRIVATE", false),
+            ("CKA_VERIFY", true),
+        ],
+        _ => &[],
     }
 }
 

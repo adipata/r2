@@ -81,6 +81,7 @@ fn test_core_stays_console_free() {
         "base64",
         "anstyle",
         "tracing",
+        "ml-dsa", // r2_core::pqc seed expansion (spec §5.22)
     ];
     allowed.sort_unstable();
     assert_eq!(deps, allowed);
