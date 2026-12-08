@@ -1,6 +1,6 @@
 # r2 — plan for post-quantum algorithms (ML-KEM, ML-DSA, SLH-DSA, HSS, XMSS)
 
-Status: **plan accepted 2026-12-07 (Q9 and Q19 open), nothing built** · Date: 2026-12-05 · Base: `main` at f0c66fe (v0.2.5)
+Status: **plan accepted 2026-12-07 (Q9 open), nothing built** · Date: 2026-12-05 · Base: `main` at f0c66fe (v0.2.5)
 · Supersedes the 2026-11-17 Doc "r2 PQC integration plan" (Luna-focused, 17 questions),
 whose findings are carried over here.
 
@@ -17,9 +17,9 @@ This plan adds the five PKCS#11 3.2 post-quantum families to r2, on both provide
 The requirement that shapes the plan: **the memory provider supports all five**, not only
 the PKCS#11 provider. Section 5 picks the Rust crates for that.
 
-Adrian accepted the recommendations of §10 on 2026-12-07, except Q9 and Q19, which wait
-on his tests on the real Luna. Where the text below says "recommendation", read it as
-decided unless it depends on Q9 or Q19.
+Adrian accepted the recommendations of §10 on 2026-12-07, except Q9, which waits
+on his test on the real Luna (Q19 was answered on 2026-12-08: no SLH-DSA or XMSS there). Where the text below says "recommendation", read it as
+decided unless it depends on Q9.
 
 ---
 
@@ -195,12 +195,15 @@ Caveats, still true at 0.12.1:
 
 | Token | ML-KEM | ML-DSA | SLH-DSA | HSS | XMSS | Notes |
 |---|---|---|---|---|---|---|
-| Thales Luna 7, fw 7.9+ (Adrian's) | yes, via proprietary `CA_EncapsulateKey`/`CA_DecapsulateKey` | yes, plus `CKM_EXTMU_ML_DSA`; always hedged; refuses `C_VerifySignature*`; private keys cannot be created, wrapped or unwrapped | not documented | yes (fw 7.8.9+): SHA-256 n32/n24, H5–H20, W1–W8, 1–8 levels, total height ≤ 64, no SHAKE | not documented | fw 7.10.0 (Nov 2026) only speeds up ML-DSA. Latest client 10.9.5. |
+| Thales Luna 7, fw 7.9+ (Adrian's) | yes, via proprietary `CA_EncapsulateKey`/`CA_DecapsulateKey` | yes, plus `CKM_EXTMU_ML_DSA`; always hedged; refuses `C_VerifySignature*`; private keys cannot be created, wrapped or unwrapped | **no** (not listed, checked 2026-12-08) | yes (fw 7.8.9+): SHA-256 n32/n24, H5–H20, W1–W8, 1–8 levels, total height ≤ 64, no SHAKE | **no** (not listed, checked 2026-12-08) | fw 7.10.0 (Nov 2026) only speeds up ML-DSA. Latest client 10.9.5. |
 | SoftHSM 2.6.1 / 2.7.0 (CI today) | no | no | no | no | no | |
 | SoftHSMv2 `main` (unreleased) | yes | yes | yes (merged Nov 2026) | no | no | needs OpenSSL 3.5+ and `--enable-mldsa`/`--enable-mlkem` style flags |
 | kryoptic (OpenSSL 3.5 soft token, 3.2) | yes | yes | yes | check | check | second fixture option |
 
-Open: which mechanisms Adrian's partition lists for SLH-DSA and XMSS (§10, Q19).
+Adrian's partition (`lunacm partition showmechanism`, 2026-12-08) lists `CKM_ML_KEM_KEY_PAIR_GEN`,
+`CKM_ML_KEM`, `CKM_ML_DSA_KEY_PAIR_GEN`, `CKM_ML_DSA`, `CKM_HASH_ML_DSA`, all ten
+`CKM_HASH_ML_DSA_<hash>`, `CKM_EXTMU_ML_DSA`, `CKM_HSS_KEY_PAIR_GEN` and `CKM_HSS`. It lists
+no SLH-DSA and no XMSS/XMSS^MT mechanism (Q19, answered).
 
 ---
 
@@ -456,7 +459,7 @@ The stateful guard rails (§6.6) land in PR 5 and are reused by PR 6.
 ## 10. Decisions and open questions
 
 **Decided 2026-12-07:** Adrian accepted the recommendation for every question except Q9
-and Q19, which stay open until he has tested on the real Luna. Questions from the 2026-11-17 plan are
+and Q19. Q19 was answered on 2026-12-08. Q9 stays open until he has tested on the real Luna. Questions from the 2026-11-17 plan are
 marked (was Qn). Its Q1 (scope), Q11 (Luna HSS types, now from the Luna guide), Q15
 (memory provider, now required for all five) and Q17 (wait for PR #11, merged) are settled
 and dropped.
@@ -481,7 +484,7 @@ and dropped.
 | 16 | Stateful crates: `hbs-lms` (2024 alpha, full HSS) and `pq-xmss` (new, unaudited), or wait / write HSS over RustCrypto `lms-signature`? | Use `hbs-lms` and `pq-xmss`, pinned, with r2's own vector tests. Memory stateful keys are session-only, so the exposure is small. |
 | 17 | Real PQC token in CI: build SoftHSMv2 `main` at a pinned commit, add kryoptic, or neither until a SoftHSM release? | SoftHSM `main` pinned, in a separate CI job, from PR 2 on. |
 | 18 | Restrict generation to SP 800-208-approved HBS sets (XMSS SHA2-256/192 and SHAKE256, no RFC 8391 SHA-512/SHAKE128 sets)? | Yes for generate; verify accepts every RFC set. |
-| 19 | Does your Luna list SLH-DSA or XMSS mechanisms? Please send `partition showmechanism` output (or the `mechanisms` command output from r2) | **Open: Adrian tests on the Luna.** Without it, the PKCS#11 paths for SLH-DSA and XMSS are built to the 3.2 spec and tested only on SoftHSM (SLH-DSA) and FakeBackend (XMSS). |
+| 19 | Does your Luna list SLH-DSA or XMSS mechanisms? | **Answered 2026-12-08: no.** The partition lists ML-KEM, ML-DSA (pure, all hash variants, ExtMu) and HSS only (§4). So the PKCS#11 paths for SLH-DSA and XMSS are built to the 3.2 spec and tested only on SoftHSM (SLH-DSA) and FakeBackend (XMSS); on the Luna they simply are not advertised. |
 | 20 | Should `keys` show the parameter set in the existing size/curve column (`ML-DSA-65`, `ML-KEM-768`, `SLH-DSA-SHA2-128s`, `HSS L2 H10/W8`, `XMSS-SHA2_10_256`) (was Q3)? | Yes, no new column. |
 
 ---
