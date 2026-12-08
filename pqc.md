@@ -1,6 +1,6 @@
 # r2 — plan for post-quantum algorithms (ML-KEM, ML-DSA, SLH-DSA, HSS, XMSS)
 
-Status: **plan accepted 2026-12-07 (Q9 open), nothing built** · Date: 2026-12-05 · Base: `main` at f0c66fe (v0.2.5)
+Status: **plan accepted 2026-12-07 (all questions answered by 2026-12-08), nothing built** · Date: 2026-12-05 · Base: `main` at f0c66fe (v0.2.5)
 · Supersedes the 2026-11-17 Doc "r2 PQC integration plan" (Luna-focused, 17 questions),
 whose findings are carried over here.
 
@@ -17,9 +17,10 @@ This plan adds the five PKCS#11 3.2 post-quantum families to r2, on both provide
 The requirement that shapes the plan: **the memory provider supports all five**, not only
 the PKCS#11 provider. Section 5 picks the Rust crates for that.
 
-Adrian accepted the recommendations of §10 on 2026-12-07, except Q9, which waits
-on his test on the real Luna (Q19 was answered on 2026-12-08: no SLH-DSA or XMSS there). Where the text below says "recommendation", read it as
-decided unless it depends on Q9.
+Adrian accepted the recommendations of §10 on 2026-12-07. Q9 and Q19 waited on his checks
+of the real Luna and were answered on 2026-12-08: the `CA_*` ML-KEM fallback is required,
+and the Luna has no SLH-DSA or XMSS. Where the text below says "recommendation", read it
+as decided.
 
 ---
 
@@ -205,6 +206,20 @@ Adrian's partition (`lunacm partition showmechanism`, 2026-12-08) lists `CKM_ML_
 `CKM_HASH_ML_DSA_<hash>`, `CKM_EXTMU_ML_DSA`, `CKM_HSS_KEY_PAIR_GEN` and `CKM_HSS`. It lists
 no SLH-DSA and no XMSS/XMSS^MT mechanism (Q19, answered).
 
+Luna client 10.9.5 (`cryptoki.dll` 10.9.5.160, 64-bit; export table and strings read by Adrian,
+2026-12-08, not called at runtime) is PKCS#11 3.0 plus Thales extensions, not 3.2:
+
+- It exports `C_GetFunctionList` and `CA_GetFunctionList` (both report version 2.20) and no
+  `C_GetInterface`/`C_GetInterfaceList`.
+- `C_EncapsulateKey` and `C_DecapsulateKey` are absent, as exports and as strings. ML-KEM is
+  reachable only through `CA_EncapsulateKey`/`CA_DecapsulateKey` (Q9, answered).
+- Of the 3.x additions only the 3.0 ones are exported (`C_LoginUser`, `C_SessionCancel`, the
+  message functions). No `C_VerifySignature*`, `C_WrapKeyAuthenticated`,
+  `C_GetSessionValidationFlags` or `C_AsyncComplete`.
+
+Consequence: on the Luna, cryptoki falls back to the 2.x function list, the standard
+encapsulation path returns "function not supported", and r2 uses the `CA_*` fallback.
+
 ---
 
 ## 5. Memory provider: crate evaluation
@@ -351,7 +366,7 @@ encap <public-key> [--label l] [--template path] [--out file]
 decap <private-key> <ciphertext> [--label l] [--template path]
 ```
 
-- `encap` creates the shared secret as a key object on the same provider (default per Q9,
+- `encap` creates the shared secret as a key object on the same provider (default per Q8,
   editable in the template editor like `unwrap`) and prints or writes the ciphertext.
   `decap` recreates the same key. The new key works straight away with the AES operations,
   `wrap` and `kek`.
@@ -359,7 +374,7 @@ decap <private-key> <ciphertext> [--label l] [--template path]
   implementations (spec §4.5 change).
 - PKCS#11: standard `C_EncapsulateKey`/`C_DecapsulateKey` through cryptoki first; on Luna,
   fall back to `CA_EncapsulateKey`/`CA_DecapsulateKey` when the standard functions are
-  missing (Q9, open). The fallback is a new audited unsafe site in `r2-pkcs11` (spec §4.1.3).
+  missing (Q9: required for client 10.9.5, §4). The fallback is a new audited unsafe site in `r2-pkcs11` (spec §4.1.3).
 - Memory: `ml-kem` `encapsulate`/`decapsulate`; the 32-byte secret becomes a memory secret
   key (`Zeroizing`).
 - An optional `--raw` on memory `encap` to print the shared secret (diagnostics) is **not**
@@ -459,7 +474,7 @@ The stateful guard rails (§6.6) land in PR 5 and are reused by PR 6.
 ## 10. Decisions and open questions
 
 **Decided 2026-12-07:** Adrian accepted the recommendation for every question except Q9
-and Q19. Q19 was answered on 2026-12-08. Q9 stays open until he has tested on the real Luna. Questions from the 2026-11-17 plan are
+and Q19. Both were answered on 2026-12-08 from his checks of the Luna (see their rows). No question is open. Questions from the 2026-11-17 plan are
 marked (was Qn). Its Q1 (scope), Q11 (Luna HSS types, now from the Luna guide), Q15
 (memory provider, now required for all five) and Q17 (wait for PR #11, merged) are settled
 and dropped.
@@ -474,7 +489,7 @@ and dropped.
 | 6 | External μ: accept a ready μ, the message (r2 computes μ), or both; built in rather than a custom mechanism (was Q6, Q7)? | Both inputs. Built in, advertised only when the token lists 0x80000175; memory always. |
 | 7 | ML-KEM: dedicated `encap`/`decap` commands (was Q8)? | Yes. Encapsulation creates a key, like `unwrap`/`derive`. |
 | 8 | Default type of the encapsulated key (was Q9)? | AES-256, not extractable, editable in the template editor; generic secret allowed. |
-| 9 | Luna ML-KEM: add the `CA_EncapsulateKey`/`CA_DecapsulateKey` fallback, a new unsafe site (was Q10)? | **Open: Adrian tests on the Luna.** Recommendation: yes, loaded by symbol only when the standard functions are missing. Could you check whether client 10.9.5 hands out a 3.2 interface through `C_GetInterface`? Then the fallback may be unnecessary. |
+| 9 | Luna ML-KEM: add the `CA_EncapsulateKey`/`CA_DecapsulateKey` fallback, a new unsafe site (was Q10)? | **Answered 2026-12-08: yes, the fallback is required.** Luna client 10.9.5 exports no `C_GetInterface`, `C_EncapsulateKey` or `C_DecapsulateKey` (§4), so ML-KEM on the Luna is reachable only through `CA_EncapsulateKey`/`CA_DecapsulateKey`. Loaded by symbol, used only when the standard functions are missing. |
 | 10 | Refuse copy, transfer, export and wrap of HSS/XMSS private keys on every provider, with no override (was Q12)? | Yes. Copying state is the one way an operator can break these schemes. |
 | 11 | Memory HSS/XMSS keys die at exit. Allow them anyway (testing, cross-checks), and cap the tree size at generation (e.g. total height ≤ 20)? | Allow, with a one-line notice at generation that the key is session-only; cap total height at 20 in memory, no cap on PKCS#11. |
 | 12 | Print signatures left after every HSS/XMSS signature (was Q13)? | Yes, one line, also in `key info`; warn below 1% of the total or under 100. |
