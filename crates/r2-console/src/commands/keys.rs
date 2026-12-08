@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 use r2_core::codec::decode_data;
 use r2_core::error::ConsoleError;
 use r2_core::io::{Renderable, busy_with, table};
-use r2_core::keys::{Curve, KeyAlgorithm, KeyClass, KeyInfo, display_refs, parse_ref};
+use r2_core::keys::{Curve, KeyAlgorithm, KeyClass, KeyInfo, ParamSet, display_refs, parse_ref};
 use r2_core::params::{ParamKind, ParamSpec, ParamStruct, ParamValue, Verb};
 use r2_core::runtime::{
     check_interrupt, format_elapsed, take_operation_time, timed, timing_suffix,
@@ -93,10 +93,13 @@ fn size_or_curve(info: &KeyInfo) -> String {
     if let Some(bits) = info.size_bits {
         return bits.to_string();
     }
-    match &info.curve {
-        Some(curve) => curve.as_str().to_owned(),
-        None => "-".to_owned(),
+    if let Some(curve) = &info.curve {
+        return curve.as_str().to_owned();
     }
+    // a post-quantum key has neither: its parameter set stands in (pqc.md §6.8)
+    info.param_set
+        .as_ref()
+        .map_or_else(|| "-".to_owned(), ParamSet::name)
 }
 
 fn key_row(ref_text: String, info: &KeyInfo) -> Vec<String> {
@@ -525,11 +528,15 @@ fn run_info(ctx: &AppContext, args: &BoundArgs) -> r2_core::Result<()> {
                 .as_ref()
                 .map_or_else(|| "-".to_owned(), |curve| curve.as_str().to_owned()),
         ],
-        vec![
-            "exportable".into(),
-            if info.exportable { "yes" } else { "no" }.to_owned(),
-        ],
     ];
+    if let Some(param_set) = &info.param_set {
+        // post-quantum keys only: classical layouts stay as they were
+        rows.push(vec!["parameter set".into(), param_set.name()]);
+    }
+    rows.push(vec![
+        "exportable".into(),
+        if info.exportable { "yes" } else { "no" }.to_owned(),
+    ]);
     if let Some(handle) = info.handle {
         // session-transient '@<handle>' selector (§4.3)
         rows.push(vec!["handle".into(), handle.to_string()]);
@@ -842,8 +849,21 @@ fn edit_sibling(
 /// RSA modulus sizes `generate` offers: c2's three plus 8192 (§5.3, §11 D32).
 const RSA_SIZES: [&str; 4] = ["2048", "3072", "4096", "8192"];
 
-const GENERATE_USAGE: &str = "generate <provider> <aes|rsa|ec|generic> [size=<bits>] \
-                              [curve=<name>] [--label <l>] [--id <hex>] [--template <path>]";
+const GENERATE_USAGE: &str = "generate <provider> <aes|rsa|ec|generic|ml-dsa> [size=<bits>] \
+                              [curve=<name>] [set=<44|65|87>] [--label <l>] [--id <hex>] \
+                              [--template <path>]";
+
+/// `generate … ml-dsa set=` values (spec §5.22): the FIPS 204 parameter sets ML-DSA-44,
+/// ML-DSA-65 (the default) and ML-DSA-87.
+const ML_DSA_SETS: [&str; 3] = ["44", "65", "87"];
+
+fn ml_dsa_set(value: Option<&ParamValue>) -> ParamSet {
+    match value.and_then(ParamValue::as_str) {
+        Some("44") => ParamSet::MlDsa44,
+        Some("87") => ParamSet::MlDsa87,
+        _ => ParamSet::MlDsa65,
+    }
+}
 
 /// Generic secret size: whole bytes, 8..8192 bits (§5.3).
 fn validate_generic_size(value: &ParamValue) -> r2_core::Result<()> {
@@ -901,6 +921,13 @@ fn generate_spec(kind: &str) -> Option<OperationSpec> {
                 .optional(Some(ParamValue::Enum("p256".into())))
                 .choices(&CURVES),
         ),
+        "ml-dsa" => (
+            KeyAlgorithm::MlDsa,
+            "ML-DSA keypair generation parameters",
+            ParamSpec::new("set", ParamKind::Enum, "ML-DSA parameter set")
+                .optional(Some(ParamValue::Enum("65".into())))
+                .choices(&ML_DSA_SETS),
+        ),
         _ => return None,
     };
     Some(OperationSpec {
@@ -927,7 +954,7 @@ impl Command for GenerateCommand {
         "generate"
     }
     fn summary(&self) -> &'static str {
-        "Generate a key (AES / generic secret) or keypair (RSA/EC) on a provider"
+        "Generate a key (AES / generic secret) or keypair (RSA/EC/ML-DSA) on a provider"
     }
     fn usage(&self) -> &'static str {
         GENERATE_USAGE
@@ -936,11 +963,11 @@ impl Command for GenerateCommand {
         let provider = ctx
             .providers
             .get(positional(args, 0, "provider", GENERATE_USAGE)?)?;
-        let kind = positional(args, 1, "aes|rsa|ec|generic", GENERATE_USAGE)?;
+        let kind = positional(args, 1, "aes|rsa|ec|generic|ml-dsa", GENERATE_USAGE)?;
         let Some(spec) = generate_spec(kind) else {
             return Err(
                 ConsoleError::generic(format!("unknown key type '{kind}'")).with_hint(format!(
-                    "valid types: aes, rsa, ec, generic — usage: {GENERATE_USAGE}"
+                    "valid types: aes, rsa, ec, generic, ml-dsa — usage: {GENERATE_USAGE}"
                 )),
             );
         };
@@ -956,7 +983,11 @@ impl Command for GenerateCommand {
 
         let mut size_bits: Option<u32> = None;
         let mut curve: Option<Curve> = None;
-        let algorithm = if kind == "ec" {
+        let mut param_set: Option<ParamSet> = None;
+        let algorithm = if kind == "ml-dsa" {
+            param_set = Some(ml_dsa_set(resolved.get("set")));
+            spec.algorithm
+        } else if kind == "ec" {
             let name = resolved
                 .get("curve")
                 .and_then(ParamValue::as_str)
@@ -1007,10 +1038,12 @@ impl Command for GenerateCommand {
         let mut request = GenerateRequest::new(algorithm, label);
         request.size_bits = size_bits;
         request.curve = curve.clone();
+        request.param_set = param_set.clone();
         request.key_id = key_id;
         request.template = template;
         request.public_template = public_template;
         let what = match (size_bits, &curve) {
+            _ if param_set.is_some() => param_set.as_ref().map(ParamSet::name).unwrap_or_default(),
             (Some(bits), _) if bits != 0 => format!("{bits}-bit {}", algorithm.as_str()),
             (_, Some(curve)) => format!("{} {}", curve.as_str(), algorithm.as_str()),
             _ => format!("None {}", algorithm.as_str()),
@@ -1051,7 +1084,7 @@ impl Command for GenerateCommand {
             return complete_paths(cursor_token); // §5.1 PathCompleter rule
         }
         if completed == 1 {
-            return owned(&["aes", "rsa", "ec", "generic"]);
+            return owned(&["aes", "rsa", "ec", "generic", "ml-dsa"]);
         }
         let mut candidates = owned(&["--label", "--id", "--template"]);
         match tokens.get(2).map(String::as_str) {
@@ -1063,6 +1096,7 @@ impl Command for GenerateCommand {
             Some("generic") => {
                 candidates.extend(GENERIC_SIZE_SUGGESTIONS.map(|s| format!("size={s}")));
             }
+            Some("ml-dsa") => candidates.extend(ML_DSA_SETS.map(|s| format!("set={s}"))),
             _ => {}
         }
         candidates

@@ -113,6 +113,21 @@ pub(crate) enum MechSpec {
     },
     /// Ed25519: NULL params (pure); Ed448: CK_EDDSA_PARAMS{phFlag=0, no context}.
     Eddsa { ckm: u64, ed448: bool },
+    /// CK_SIGN_ADDITIONAL_CONTEXT (PKCS#11 3.2: CKM_ML_DSA and the CKM_HASH_ML_DSA_<hash>
+    /// family): `hedge` is a CKH_* value, an empty context → NULL pContext.
+    SignContext {
+        ckm: u64,
+        hedge: u64,
+        context: Vec<u8>,
+    },
+    /// CK_HASH_SIGN_ADDITIONAL_CONTEXT (CKM_HASH_ML_DSA over a digest the caller computed):
+    /// as `SignContext`, plus the CKM of the hash that made the digest.
+    HashSignContext {
+        ckm: u64,
+        hedge: u64,
+        context: Vec<u8>,
+        hash_ckm: u64,
+    },
 }
 
 /// One instance per Pkcs11Provider (it owns that provider's session). All `&self`.

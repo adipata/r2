@@ -73,6 +73,7 @@ fn key(algorithm: KeyAlgorithm, key_class: KeyClass, curve: Option<Curve>) -> Ke
         exportable: true,
         attributes: BTreeMap::new(),
         handle: None,
+        param_set: None,
     }
 }
 

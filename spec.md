@@ -394,6 +394,8 @@ LICENSE                       GPL-3.0 (c2's license, §9)                       
 .github/workflows/release.yml                                                      R12
 scripts/softhsm-init.sh       §4.10.5 contract                                     R0
 scripts/build-softhsm.sh      builds SoftHSM 2.7.0 from its tag for the CI matrix  R0
+scripts/build-softhsm-pqc.sh  builds a pinned SoftHSM main with ML-DSA against a
+                              pinned OpenSSL 3.5 for CI job `softhsm-pqc` (§8)     PQ2
 scripts/release/**            release build/smoke scripts used by release.yml      R12
 spec.md  CLAUDE.md  PLAN.md                                                        S0
 loops.md                      S0 creates; each loop edits ONLY its own STATUS row
@@ -423,6 +425,8 @@ crates/r2-core/               (lib)
   src/catalog.rs              CKA_CATALOG static table (§4.5.5); R0 materializes the
                               table verbatim from §4.5.5                           R5a
   src/keyparse.rs             parse_key_material (§4.4.3)                          R6
+  src/pqc.rs                  post-quantum SPKI codec, OIDs, refusals (§5.21;
+                              r2 addition, no loop)                                —
   src/x509build.rs            self-signed cert, CSR (+ RFC 4514 subject parser),
                               PKCS#12 build (§4.4.4)                               R6
   src/x509info.rs             rfc4514_string, certificate_details, cert_attributes,
@@ -456,6 +460,7 @@ crates/r2-ops/                (lib)
   src/lib.rs  src/model.rs  src/registry.rs  src/custom.rs
   src/builtin_aes.rs src/builtin_rsa.rs src/builtin_ec.rs src/builtin_generic.rs
                                                        (§4.6)                      R3
+  src/builtin_pq.rs           the ML-DSA rows (§4.6.6 34–39, §5.22)                PQ2
   src/params.rs               ParamResolver (§4.6.4)                               R7
 
 crates/r2-memory/             (lib)
@@ -720,11 +725,11 @@ Third-party dependencies per crate (normal dependencies; versions in §4.1.4):
 
 | crate | third-party dependencies |
 |---|---|
-| r2-core | `openssl`, `der`, `spki`, `x509-cert`, `const-oid`, `secrecy`, `zeroize`, `indexmap`, `hex`, `base64`, `anstyle`, `tracing`; optional build-dependency `openssl-src` (feature `vendored-openssl` only, §4.1.4) |
+| r2-core | `openssl`, `der`, `spki`, `x509-cert`, `const-oid`, `ml-dsa`, `secrecy`, `zeroize`, `indexmap`, `hex`, `base64`, `anstyle`, `tracing`; optional build-dependency `openssl-src` (feature `vendored-openssl` only, §4.1.4) |
 | r2-config | `serde_yaml_ng`, `yaml-rust2`, `indexmap`, `tracing` |
 | r2-provider | `openssl`, `secrecy`, `zeroize`, `tracing` |
 | r2-ops | `indexmap`, `tracing` |
-| r2-memory | `openssl`, `secrecy`, `zeroize`, `tracing` |
+| r2-memory | `openssl`, `ml-dsa`, `secrecy`, `zeroize`, `tracing` |
 | r2-pkcs11 | `cryptoki`, `cryptoki-sys`, `libloading`, `openssl`, `secrecy`, `zeroize`, `indexmap`, `tracing` |
 | r2-services | `secrecy`, `zeroize`, `indexmap`, `tracing` |
 | r2-console | `reedline`, `crossterm`, `nu-ansi-term`, `rpassword`, `indicatif`, `console`, `anstream`, `anstyle`, `unicode-width`, `secrecy`, `zeroize`, `indexmap`, `tracing` |
@@ -740,6 +745,7 @@ reviews can check a new line quickly):
 | `cryptoki`, `cryptoki-sys`, `libloading` | `r2-pkcs11` only. No cryptoki type appears in any `pub` item. |
 | `openssl` | `r2-core`, `r2-provider`, `r2-memory`, `r2-pkcs11` (software fallbacks and attribute-material conversion, as c2's `provider.py` used pyca), `r2-testkit` — never `r2-config`, `r2-ops`, `r2-services`, `r2-console`, `r2-cli` |
 | `der`, `spki`, `x509-cert`, `const-oid` | `r2-core` only |
+| `ml-dsa` | `r2-memory` (the ML-DSA engine, `src/pq.rs`) and `r2-core` (only `pqc::ml_dsa_expand_seed`, so a seed-only PKCS#8 can be imported into a PKCS#11 token, and `pqc::ml_dsa_private_public_spki`, so `export --public` of a private key works; §5.22) — never `r2-pkcs11` or any crate above the providers |
 | `openssl-src` | `r2-core` only, as an optional `[build-dependencies]` entry enabled by `vendored-openssl` (it is never called; it only unifies features with openssl-sys's own openssl-src build-dependency) |
 | `serde_yaml_ng`, `yaml-rust2` | `r2-config` only (other crates use `r2_config::yaml`, §4.8.5) |
 | `reedline`, `crossterm`, `nu-ansi-term`, `rpassword`, `indicatif`, `console` | `r2-console` only (`nu-ansi-term` is reedline 0.49's `Style` type: `StyledText`, `DefaultHinter::with_style`; reedline does not re-export it) |
@@ -857,6 +863,7 @@ der            = { version = "0.8.2", features = ["std", "pem", "oid"] }
 spki           = { version = "0.8.0", features = ["std", "pem"] }
 x509-cert      = { version = "0.3.0", features = ["std", "pem"] }
 const-oid      = { version = "0.10.2", features = ["db"] }
+ml-dsa         = { version = "=0.1.2", features = ["zeroize"] }   # FIPS 204 (§5.22); pkcs8 0.11 → der 0.8
 secrecy        = "0.10"             # cryptoki::types::AuthPin = secrecy 0.10 SecretString
 zeroize        = "1.8"
 indexmap       = "2"
@@ -1202,7 +1209,8 @@ impl fmt::Display for KeyClass { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fm
 /// Exact tokens only; anything else → Generic "unknown key class {s!r}".
 impl FromStr for KeyClass { type Err = ConsoleError; fn from_str(s: &str) -> Result<Self> { .. } }
 
-/// Token: "aes" | "rsa" | "ec" | "ec-edwards" | "ec-montgomery" | "generic" | "none" | "other".
+/// Token: "aes" | "rsa" | "ec" | "ec-edwards" | "ec-montgomery" | "generic" | "ml-kem" |
+/// "ml-dsa" | "slh-dsa" | "hss" | "xmss" | "xmssmt" | "none" | "other".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum KeyAlgorithm {
     Aes,
@@ -1215,6 +1223,15 @@ pub enum KeyAlgorithm {
     EcMontgomery,
     /// CKK_GENERIC_SECRET (HMAC keys); CKK_SHA*_HMAC key types fold here on read.
     Generic,
+    /// The post-quantum key types of PKCS#11 3.2 (§5.21): CKK_ML_KEM (FIPS 203), CKK_ML_DSA
+    /// (FIPS 204), CKK_SLH_DSA (FIPS 205), CKK_HSS (RFC 8554), CKK_XMSS and CKK_XMSSMT
+    /// (RFC 8391). Recognised, not yet created or operated on (§5.21).
+    MlKem,
+    MlDsa,
+    SlhDsa,
+    Hss,
+    Xmss,
+    XmssMt,
     /// Data objects carry no algorithm. Always written qualified (`KeyAlgorithm::None`).
     None,
     /// PKCS#11 key type r2 cannot model — listing/info/delete/edit only, never operated on.
@@ -1225,17 +1242,79 @@ impl KeyAlgorithm {
     pub fn as_str(self) -> &'static str { .. }
     /// e.g. "KeyAlgorithm.EC_EDWARDS" (FakeProvider call log).
     pub fn py_name(self) -> &'static str { .. }
-    /// CKK_AES, CKK_RSA, CKK_EC, CKK_EC_EDWARDS, CKK_EC_MONTGOMERY, CKK_GENERIC_SECRET;
-    /// None for `None`/`Other`.
+    /// CKK_AES, CKK_RSA, CKK_EC, CKK_EC_EDWARDS, CKK_EC_MONTGOMERY, CKK_GENERIC_SECRET,
+    /// CKK_ML_KEM, CKK_ML_DSA, CKK_SLH_DSA, CKK_HSS, CKK_XMSS, CKK_XMSSMT; None for
+    /// `None`/`Other`.
     pub fn ckk_symbol(self) -> Option<&'static str> { .. }
-    /// False for `None` and `Other` (c2 NON_CREATABLE_ALGORITHMS).
+    /// False for `None` and `Other` (c2 NON_CREATABLE_ALGORITHMS). True for the
+    /// post-quantum algorithms although no provider creates them yet (§5.21).
     pub fn is_creatable(self) -> bool { .. }
     /// Ec | EcEdwards | EcMontgomery (the keyparse "ec" hint family).
     pub fn is_ec_family(self) -> bool { .. }
+    /// MlKem | MlDsa | SlhDsa | Hss | Xmss | XmssMt.
+    pub fn is_post_quantum(self) -> bool { .. }
+    /// Hss | Xmss | XmssMt: each signature uses up a one-time key, so the private key
+    /// carries state and is never exported, copied or wrapped (§5.21).
+    pub fn is_stateful(self) -> bool { .. }
 }
 impl fmt::Display for KeyAlgorithm { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { .. } }
 /// Exact tokens only; anything else → Generic "unknown key algorithm {s!r}".
 impl FromStr for KeyAlgorithm { type Err = ConsoleError; fn from_str(s: &str) -> Result<Self> { .. } }
+
+/// The twelve SLH-DSA parameter sets of FIPS 205, in CKP_SLH_DSA_* order (values 1..=12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SlhDsaSet {
+    Sha2_128s, Shake128s, Sha2_128f, Shake128f, Sha2_192s, Shake192s,
+    Sha2_192f, Shake192f, Sha2_256s, Shake256s, Sha2_256f, Shake256f,
+}
+impl SlhDsaSet {
+    /// CKP order: `ALL[i]` has CKA_PARAMETER_SET value `i + 1`.
+    pub const ALL: [SlhDsaSet; 12] = [ .. ];
+    /// "SHA2-128s" … "SHAKE-256f" (the FIPS 205 name without its "SLH-DSA-" prefix).
+    pub fn as_str(self) -> &'static str { .. }
+}
+
+/// Shape of an HSS key (RFC 8554): the number of levels and the LMS / LM-OTS type of each
+/// level, as the IANA "Leighton-Micali Signatures" registry numbers (RFC 8554, RFC 9858).
+/// A public key names only its top level, so `lms_types`/`lmots_types` then hold one entry
+/// whatever `levels` is; a PKCS#11 private key holds one entry per level.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HssParams { pub levels: u32, pub lms_types: Vec<u32>, pub lmots_types: Vec<u32> }
+
+/// A post-quantum parameter set (§5.21). ML-KEM, ML-DSA and SLH-DSA sets are the PKCS#11
+/// 3.2 CKP_* values; XMSS and XMSS^MT sets are the parameter-set identifiers of RFC 8391 /
+/// SP 800-208 (which is also what CKA_PARAMETER_SET holds); HSS has no single identifier.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ParamSet {
+    MlKem512, MlKem768, MlKem1024,
+    MlDsa44, MlDsa65, MlDsa87,
+    SlhDsa(SlhDsaSet),
+    Hss(HssParams),
+    Xmss(u32),
+    XmssMt(u32),
+}
+impl ParamSet {
+    pub fn algorithm(&self) -> KeyAlgorithm { .. }
+    /// The CKA_PARAMETER_SET value: 1..=3 for ML-KEM and ML-DSA, 1..=12 for SLH-DSA, the
+    /// identifier for XMSS / XMSS^MT; None for HSS.
+    pub fn ckp(&self) -> Option<u64> { .. }
+    /// Inverse of `ckp` for `algorithm` (the same number means different sets per key
+    /// type). None for a value r2 has no name for, for HSS and for classical algorithms.
+    pub fn from_ckp(algorithm: KeyAlgorithm, value: u64) -> Option<ParamSet> { .. }
+    /// The display name: "ML-KEM-768", "ML-DSA-65", "SLH-DSA-SHA2-128s", "XMSS-SHA2_10_256",
+    /// "XMSSMT-SHA2_20/2_256", and for HSS "HSS L<levels> H<h>[,<h>…]/W<w>[,<w>…]" (one
+    /// cell when every level agrees; a non-default hash appends " SHA256-192",
+    /// " SHAKE256-256" or " SHAKE256-192"). Unknown ids render as "0x…".
+    pub fn name(&self) -> String { .. }
+}
+impl fmt::Display for ParamSet { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { .. } }
+/// (hash tag, tree height) of an LMS type; (hash tag, Winternitz width) of an LM-OTS type
+/// (RFC 8554, RFC 9858). None for an unassigned number.
+pub fn lms_type_info(lms_type: u32) -> Option<(&'static str, u32)> { .. }
+pub fn lmots_type_info(lmots_type: u32) -> Option<(&'static str, u32)> { .. }
+/// Name of an XMSS (`multi_tree` false: ids 1..=0x15) or XMSS^MT (ids 1..=0x38) parameter
+/// set of RFC 8391 / SP 800-208; None for an unassigned id.
+pub fn xmss_set_name(id: u32, multi_tree: bool) -> Option<String> { .. }
 
 /// Curve names (c2 `curve: str`). Token: "p256" "p384" "p521" "ed25519" "ed448" "x25519"
 /// "x448". `Other(name)` exists only for parity with c2's keyparse/memory classifier, which
@@ -1312,6 +1391,10 @@ pub struct KeyInfo {
     /// Pkcs11Provider to re-target the EXACT object among same-label/id/class twins (no
     /// unique match → AmbiguousKey, never a silent first match). Memory: None.
     pub handle: Option<u64>,
+    /// Parameter set of a post-quantum key or of a certificate carrying one (§5.21); None
+    /// for every classical object, and for a post-quantum key whose set the token
+    /// withholds or r2 has no name for.
+    pub param_set: Option<ParamSet>,
 }
 
 /// Parsed key material in a §4.3 canonical format. `Debug` is implemented by hand and
@@ -1900,6 +1983,11 @@ pub struct CertFacts {
     pub serial_der: Vec<u8>,
     /// First CN of the subject, UTF-8 (`label_hint`).
     pub subject_cn: Option<String>,
+    /// Parameter set of an embedded post-quantum key. `cert_facts` recognises such a key
+    /// (`pqc::parse_public_spki`, before OpenSSL sees it) under every classifier (since
+    /// §5.22; PQ1 did so under `Classifier::Pkcs11` only); `spki_der` is then the
+    /// certificate's own SPKI bytes (§5.21).
+    pub param_set: Option<ParamSet>,
 }
 
 /// Which of c2's two key classifiers a caller mirrors.
@@ -2175,6 +2263,10 @@ pub struct GenerateRequest {
     pub template: Option<KeyTemplate>,
     /// PUBLIC half of a keypair.
     pub public_template: Option<KeyTemplate>,
+    /// The parameter set of a post-quantum key pair (§5.22; `new` sets None). Required
+    /// for `KeyAlgorithm::MlDsa`, where it must be an ML-DSA set: otherwise Param "an
+    /// ML-DSA parameter set is required for ml-dsa" (param_name "param_set").
+    pub param_set: Option<ParamSet>,
 }
 impl GenerateRequest {
     pub fn new(algorithm: KeyAlgorithm, label: impl Into<String>) -> Self { .. }
@@ -2519,9 +2611,13 @@ pub const ECDH: &str = "ECDH";
 pub const AES_KEY_WRAP: &str = "AES-KEY-WRAP";
 pub const AES_KEY_WRAP_PAD: &str = "AES-KEY-WRAP-PAD";
 pub const RSA_AES_KEY_WRAP: &str = "RSA-AES-KEY-WRAP";
-pub const CANONICAL_MECHANISMS: [&str; 17] = [
+pub const ML_DSA: &str = "ML-DSA";                 // §5.22
+pub const HASH_ML_DSA: &str = "HASH-ML-DSA";
+pub const ML_DSA_EXTMU: &str = "ML-DSA-EXTMU";
+pub const CANONICAL_MECHANISMS: [&str; 20] = [
     AES_ECB, AES_CBC, AES_CTR, AES_GCM, AES_CMAC, AES_GMAC, HMAC, RSA_OAEP, RSA_PKCS1,
     RSA_PSS, RSA_RAW, ECDSA, EDDSA, ECDH, AES_KEY_WRAP, AES_KEY_WRAP_PAD, RSA_AES_KEY_WRAP,
+    ML_DSA, HASH_ML_DSA, ML_DSA_EXTMU,
 ];
 ```
 
@@ -2800,6 +2896,11 @@ pub const CKA_CATALOG: &[CatalogEntry] = &[
     e("CKA_KEY_GEN_MECHANISM", 0x0166, U), e("CKA_MODIFIABLE", 0x0170, B), e("CKA_COPYABLE", 0x0171, B),
     e("CKA_DESTROYABLE", 0x0172, B), e("CKA_EC_PARAMS", 0x0180, Y), e("CKA_EC_POINT", 0x0181, Y),
     e("CKA_ALWAYS_AUTHENTICATE", 0x0202, B), e("CKA_WRAP_WITH_TRUSTED", 0x0210, B),
+    // PKCS#11 3.2 post-quantum attributes (r2 addition, §5.21), after c2's 58
+    e("CKA_HSS_LEVELS", 0x0617, U), e("CKA_HSS_LMS_TYPE", 0x0618, U), e("CKA_HSS_LMOTS_TYPE", 0x0619, U),
+    e("CKA_HSS_LMS_TYPES", 0x061A, Y), e("CKA_HSS_LMOTS_TYPES", 0x061B, Y),
+    e("CKA_HSS_KEYS_REMAINING", 0x061C, U), e("CKA_PARAMETER_SET", 0x061D, U),
+    e("CKA_ENCAPSULATE", 0x0633, B), e("CKA_DECAPSULATE", 0x0634, B),
 ];
 
 /// Lookup by name: `CKA_CATALOG.iter().find(|e| e.name == name)` (R0 mandated body).
@@ -2816,9 +2917,14 @@ one-attribute read path it is just a native-endian CK_ULONG (no special casing n
 use std::borrow::Cow;
 pub use r2_core::catalog::{cka, cka_by_code, CatalogEntry, CKA_CATALOG};
 
-/// Value of a `CKO_`/`CKK_`/`CKC_`/`CKM_` name in PyKCS11's dicts (symbolic template ULONGs
-/// resolve here); None for any other name (→ Param at conversion, §4.7).
+/// Value of a `CKO_`/`CKK_`/`CKC_`/`CKM_` name in PyKCS11's dicts, or of a PKCS#11 3.2
+/// `CKK_`/`CKM_`/`CKP_` name of the §5.21 tables (symbolic template ULONGs resolve here);
+/// None for any other name (→ Param at conversion, §4.7).
 pub fn symbol_value(name: &str) -> Option<u64> { .. }
+/// The `CKP_ML_KEM_*` / `CKP_ML_DSA_*` / `CKP_SLH_DSA_*` name of a CKA_PARAMETER_SET value
+/// of key type `ckk` (the values overlap across key types); None for any other key type or
+/// value (§5.21).
+pub fn ckp_name(ckk: u64, value: u64) -> Option<&'static str> { .. }
 /// Reverse maps = PyKCS11's value→name entries (its alias choice, e.g. 0x3 → "CKK_EC").
 pub fn cko_name(code: u64) -> Option<&'static str> { .. }
 pub fn ckk_name(code: u64) -> Option<&'static str> { .. }
@@ -2840,6 +2946,14 @@ CKR_TOKEN_NOT_INITIALIZED; 11 more CKK such as CKK_ML_DSA; 55 more CKM; CKO_TRUS
 CKO_VALIDATION / CKO_VENDOR_DEFINED) and serves only as a numeric cross-check: codes that
 PyKCS11 cannot name render with c2's fallbacks (`CKR_0x%08X`, `0x%08x`), so error texts,
 `CKA_KEY_TYPE` cells and template dumps stay identical to c2's and stay loadable by c2.
+
+r2 addition (§5.21): hand-written PKCS#11 3.2 tables follow the generated ones in
+`catalog.rs` and are consulted after them — 6 CKK (`CKK_HSS` 0x46, `CKK_XMSS` 0x47,
+`CKK_XMSSMT` 0x48, `CKK_ML_KEM` 0x49, `CKK_ML_DSA` 0x4A, `CKK_SLH_DSA` 0x4B), 34 CKM (the
+HSS, XMSS, XMSS^MT, ML-KEM, ML-DSA incl. `CKM_HASH_ML_DSA*` and SLH-DSA incl.
+`CKM_HASH_SLH_DSA*` mechanisms), 18 CKP parameter sets and 2 CKR (`CKR_KEY_EXHAUSTED`
+0x203, `CKR_PARAMETER_SET_NOT_SUPPORTED` 0x209). None of their codes or names is in a
+PyKCS11 table, so the generated tables are unchanged.
 
 #### 4.5.6 PKCS#11 backend seam (`r2_pkcs11::backend`, crate-private, R5a)
 
@@ -2923,6 +3037,12 @@ pub(crate) enum MechSpec {
     Ecdh1 { kdf: u64, shared_data: Vec<u8>, public_data: Vec<u8> },
     /// Ed25519: NULL params (pure); Ed448: CK_EDDSA_PARAMS{phFlag=0, no context}.
     Eddsa { ckm: u64, ed448: bool },
+    /// CK_SIGN_ADDITIONAL_CONTEXT (PKCS#11 3.2: CKM_ML_DSA, the CKM_HASH_ML_DSA_<hash>
+    /// family, §5.22): `hedge` is a CKH_* value; an empty context → NULL pContext.
+    SignContext { ckm: u64, hedge: u64, context: Vec<u8> },
+    /// CK_HASH_SIGN_ADDITIONAL_CONTEXT (CKM_HASH_ML_DSA over a caller-computed digest):
+    /// as SignContext, plus the CKM naming the hash.
+    HashSignContext { ckm: u64, hedge: u64, context: Vec<u8>, hash_ckm: u64 },
 }
 
 /// One instance per Pkcs11Provider (it owns that provider's session). All `&self`.
@@ -3257,7 +3377,7 @@ impl OperationRegistry {
 /// else "valid choices: {all joined ', '}".
 pub fn suggest_hint(wanted: &str, known: &[&str]) -> String { .. }
 
-/// Applies builtin_aes, builtin_rsa, builtin_ec, builtin_generic (in this order); each of
+/// Applies builtin_aes, builtin_rsa, builtin_ec, builtin_generic, builtin_pq (in this order); each of
 /// those modules exports `pub fn register_builtin(reg: &mut OperationRegistry) -> Result<()>`.
 pub fn register_builtins(reg: &mut OperationRegistry) -> Result<()> { .. }
 
@@ -3404,7 +3524,8 @@ Then `validate` (its ParamError propagates and, for prompted values, re-prompts)
 Canonical names (frozen; extended only by custom-mechanism ids): `AES-ECB`, `AES-CBC`,
 `AES-CTR`, `AES-GCM`, `AES-CMAC`, `AES-GMAC`, `HMAC`, `RSA-OAEP`, `RSA-PKCS1`, `RSA-PSS`,
 `RSA-RAW`, `ECDSA`, `EDDSA`, `ECDH`, `AES-KEY-WRAP`, `AES-KEY-WRAP-PAD`, `RSA-AES-KEY-WRAP`
-(wrap-only; how the §5.5 single-shot hybrid is probed) — `r2_provider::mechanism`.
+(wrap-only; how the §5.5 single-shot hybrid is probed), and the three ML-DSA names
+`ML-DSA`, `HASH-ML-DSA`, `ML-DSA-EXTMU` (§5.22) — `r2_provider::mechanism`.
 
 CKM → name folding (R5a, so `Pkcs11Provider::mechanisms()` works before R5b merges;
 codes from `RawFns::mechanism_list`, never cryptoki's filtered list):
@@ -3439,6 +3560,9 @@ pub(crate) fn fold_mechanisms(codes: &[u64], custom: &BTreeMap<u64, String>) -> 
 | AES-KEY-WRAP | CKM_AES_KEY_WRAP |
 | AES-KEY-WRAP-PAD | CKM_AES_KEY_WRAP_PAD, CKM_AES_KEY_WRAP_KWP (KWP preferred at invocation — unambiguously RFC 5649) |
 | RSA-AES-KEY-WRAP | never (Pkcs11Provider does not advertise it, §4.5.5) |
+| ML-DSA | CKM_ML_DSA |
+| HASH-ML-DSA | CKM_HASH_ML_DSA, or any CKM_HASH_ML_DSA_<hash> (SHA224 … SHAKE256, 0x23–0x2C); the combined mechanism of the chosen hash is preferred at invocation, else CKM_HASH_ML_DSA over a local digest (§5.22) |
+| ML-DSA-EXTMU | the vendor `CKM_EXTMU_ML_DSA` (0x80000175, Thales Luna) **and** CKM_ML_DSA (a vendor code is trusted only beside the standard mechanism) |
 | custom id | the configured `ckm` |
 
 #### 4.6.6 Built-in operation table (frozen; registered by `register_builtins`)
@@ -3458,6 +3582,10 @@ clears it, §4.6.2). Shared param lists:
 - **HMAC**: `hash:ENUM "Hash" opt="sha256" {sha1,sha224,sha256,sha384,sha512}`; `mac_len:INT "MAC length in bytes (empty = full digest)" opt=None` (1..digest length; provider truncates — byte-identical to CKM_SHAx_HMAC_GENERAL)
 - **OAEP**: `hash:ENUM "Hash algorithm" opt="sha256" {sha1,sha256,sha384,sha512}`; `mgf_hash:ENUM "MGF1 hash algorithm (defaults to hash)" from=hash {sha1,sha256,sha384,sha512}`; `label:BYTES "OAEP label (empty for none)" opt=b""`
 - **SIGNHASH**: `hash:ENUM "Hash algorithm" opt="sha256" {sha1,sha224,sha256,sha384,sha512}`
+- **CTX** (§5.22): `context:BYTES "Context string (0-255 bytes, empty for none)" opt=b""`
+- **HEDGE**: `hedge:ENUM "Signature randomness (preferred = hedged when the device can)" opt="preferred" {preferred,required,deterministic}` (sign rows only)
+- **PREHASH**: `hash:ENUM "Hash of the message" opt="sha512" {sha224,sha256,sha384,sha512,sha3-224,sha3-256,sha3-384,sha3-512,shake128,shake256}`
+- **MUINPUT**: `input:ENUM "Data is the message (mu is computed from the public key) or a 64-byte mu" opt="message" {message,mu}`
 - **PSS**: SIGNHASH; `mgf_hash:ENUM "MGF1 hash algorithm (defaults to hash)" from=hash {sha1,sha224,sha256,sha384,sha512}`; `salt_len:INT "Salt length in bytes (empty = digest length, -1 = maximum)" opt=None` (absent → digest length; -1 → provider resolves ceil(bits/8) − hLen − 2)
 - **ECDH**: `peer:BYTES "Peer public key (SPKI DER or raw point 0x04||X||Y)" req`; `kdf:ENUM "KDF applied to the shared secret" opt="null" {null,sha1,sha256,sha384,sha512}`; `shared_data:BYTES "KDF shared data (empty for none)" opt=b""`; `out_len:INT "Output length in bytes (0 = curve size)" opt=0`
 - **X25519**: `peer:BYTES "Peer public key (SPKI DER or raw 32-byte u-coordinate)" req`
@@ -3502,6 +3630,12 @@ PUB = {PUBLIC, CERTIFICATE}, PRIV∪PUBK = {PRIVATE, PUBLIC}.
 | 31 | ec.derive.x448 | derive | ec-montgomery | PRIV | ECDH | x448 | X448 key agreement | X448; curves={x448} |
 | 32 | generic.sign.hmac | sign | generic | S | HMAC | hmac | HMAC (SHA-1/224/256/384/512) over a generic secret | HMAC |
 | 33 | generic.verify.hmac | verify | generic | S | HMAC | hmac | HMAC verification | HMAC |
+| 34 | ml-dsa.sign.pure | sign | ml-dsa | PRIV | ML-DSA | ml-dsa | ML-DSA signature (FIPS 204, pure) | CTX, HEDGE |
+| 35 | ml-dsa.verify.pure | verify | ml-dsa | PUB | ML-DSA | ml-dsa | ML-DSA signature verification | CTX |
+| 36 | ml-dsa.sign.hash | sign | ml-dsa | PRIV | HASH-ML-DSA | hash-ml-dsa | HashML-DSA signature (FIPS 204, pre-hashed message) | PREHASH, CTX, HEDGE |
+| 37 | ml-dsa.verify.hash | verify | ml-dsa | PUB | HASH-ML-DSA | hash-ml-dsa | HashML-DSA signature verification | PREHASH, CTX |
+| 38 | ml-dsa.sign.extmu | sign | ml-dsa | PRIV | ML-DSA-EXTMU | ml-dsa-extmu | ML-DSA signature over an external message representative (mu) | MUINPUT, CTX, HEDGE |
+| 39 | ml-dsa.verify.extmu | verify | ml-dsa | PUB | ML-DSA-EXTMU | ml-dsa-extmu | ML-DSA external-mu signature verification | MUINPUT, CTX |
 
 (The label of row 25 is literally `ECDSA signature (canonical fixed-width r||s)`; the
 `\|` above is markdown escaping.) Notes: HMAC binds to GENERIC keys only — both providers
@@ -3781,8 +3915,11 @@ use crate::yaml::Value;
 /// r2 addition of §5.19, appended after c2's six.
 pub const CONFIG_SECTIONS: [&str; 7] = ["app", "ui", "providers", "softhsm", "templates", "custom_mechanisms", "cache"];
 /// Class keys of templates.pkcs11 (§7) and of template files (§5.16).
-pub const TEMPLATE_CLASS_KEYS: [&str; 8] =
-    ["aes", "rsa_private", "rsa_public", "ec_private", "ec_public", "certificate", "generic_secret", "data"];
+/// The twelve post-quantum keys are the r2 addition of §5.21, appended after c2's eight.
+pub const TEMPLATE_CLASS_KEYS: [&str; 20] =
+    ["aes", "rsa_private", "rsa_public", "ec_private", "ec_public", "certificate", "generic_secret", "data",
+     "ml_kem_private", "ml_kem_public", "ml_dsa_private", "ml_dsa_public", "slh_dsa_private", "slh_dsa_public",
+     "hss_private", "hss_public", "xmss_private", "xmss_public", "xmssmt_private", "xmssmt_public"];
 
 /// Token: "debug" | "info" | "warning" | "error".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3897,8 +4034,9 @@ impl TemplatesSection {
 /// Data → "data"; algorithm None/Other → UnsupportedOperation "{algorithm} {class} objects
 /// have no template class key" (hint "objects of unsupported key types can be listed and
 /// deleted only"); Aes → "aes"; Generic → "generic_secret"; Rsa → "rsa_private" /
-/// "rsa_public"; Ec/EcEdwards/EcMontgomery → "ec_private" / "ec_public" (Private →
-/// "_private", any other class → "_public").
+/// "rsa_public"; Ec/EcEdwards/EcMontgomery → "ec_private" / "ec_public"; MlKem → "ml_kem_*",
+/// MlDsa → "ml_dsa_*", SlhDsa → "slh_dsa_*", Hss → "hss_*", Xmss → "xmss_*", XmssMt →
+/// "xmssmt_*" (Private → "_private", any other class → "_public").
 pub fn template_class_key(key_class: KeyClass, algorithm: KeyAlgorithm) -> Result<&'static str> { .. }
 
 /// YAML param entry of a custom mechanism; converted 1:1 into a ParamSpec by r2-ops.
@@ -6262,9 +6400,11 @@ key edit <provider>:<label>[#<id-hex>][:<class>] [--label <l>] [--id <hex>]
 key template <provider>:<label>[#<id-hex>][:<class>] <path>
                                   # §5.16: dump the COMPLETE attribute template to a
                                   # class-keyed YAML file; pkcs11 providers only
-generate <provider> <aes|rsa|ec|generic> [size=<bits>] [curve=<name>] [--label <l>] [--id <hex>]
-         [--template <path>]      # --template: §5.16 file seeds the editor(s);
-                                  # generic: size = any multiple of 8 (default 256)
+generate <provider> <aes|rsa|ec|generic|ml-dsa> [size=<bits>] [curve=<name>] [set=<44|65|87>]
+         [--label <l>] [--id <hex>] [--template <path>]
+                                  # --template: §5.16 file seeds the editor(s);
+                                  # generic: size = any multiple of 8 (default 256);
+                                  # ml-dsa: set = 44 | 65 (default) | 87 (§5.22)
 load <provider> <aes|rsa|ec|cert|generic|data|auto> <data> [--label <l>] [--id <hex>]
      [--template <path>]                       # generic/data: bytes stored verbatim (§5.4)
 load <provider> --file <path> [--format auto|aes|rsa|ec|cert|generic|data] [--password <pw>]
@@ -6564,7 +6704,7 @@ close failure at ERROR through the `log` crate; that record never reaches the co
 
 ### 5.3 Key generation
 
-`generate <provider> <aes|rsa|ec|generic> …` — size/curve resolved via `ParamResolver`
+`generate <provider> <aes|rsa|ec|generic|ml-dsa> …` (`ml-dsa`: §5.22) — size/curve resolved via `ParamResolver`
 (`aes: size∈{128,192,256}=256`; `generic: size:int=256`, any multiple of 8 in 8..8192 —
 HMAC keys should be ≥ the digest length, §5.9; `rsa: size∈{2048,3072,4096,8192}=2048`
 — 8192 is an r2 addition, §11 D32; `ec:
@@ -7687,6 +7827,264 @@ the multi-match `matches` table: UnsupportedOperation `delete refused: provider 
 is protected`, hint `set protected: false on this provider in r2.yaml to allow destructive
 actions`. The `providers` table gains a last column `protected` (`yes`/`no`).
 
+### 5.21 Post-quantum keys: recognition (r2 addition, §11 D38)
+
+First step of `pqc.md` (its PR 1). r2 **recognises** the post-quantum keys of PKCS#11 3.2
+— ML-KEM, ML-DSA, SLH-DSA, HSS, XMSS and XMSS^MT — on a PKCS#11 token: it lists them,
+shows them, edits and dumps their attributes, deletes them and exports their public keys.
+It does not yet create them or operate with them; that comes per algorithm in the later
+steps of `pqc.md`. The memory provider holds no post-quantum key yet.
+
+**Model.** `KeyAlgorithm` gains `MlKem`, `MlDsa`, `SlhDsa`, `Hss`, `Xmss`, `XmssMt`;
+`KeyInfo.param_set` and `CertFacts.param_set` carry the `ParamSet` (§4.3, §4.4.5).
+`size_bits` and `curve` are None for these keys.
+
+**Reading (PKCS#11).** CKA_KEY_TYPE maps to the algorithm. The parameter set costs a
+second batched attribute read, made only for an object whose key type is post-quantum, so
+a token without such keys never sees a 3.2 attribute type (`keys`, `key info`, the cache
+loader of §5.19):
+- ML-KEM, ML-DSA, SLH-DSA, XMSS, XMSS^MT: `CKA_PARAMETER_SET` → `ParamSet::from_ckp`. A
+  value r2 has no name for leaves `param_set` None and is kept as
+  `attributes["CKA_PARAMETER_SET"]` (Ulong).
+- HSS: `CKA_HSS_LEVELS` and `CKA_HSS_LMS_TYPES` / `CKA_HSS_LMOTS_TYPES` (CK_ULONG arrays;
+  a private key), else `CKA_HSS_LMS_TYPE` / `CKA_HSS_LMOTS_TYPE` (a public key) →
+  `ParamSet::Hss`. `CKA_HSS_KEYS_REMAINING`, when the token returns it, is
+  `attributes["CKA_HSS_KEYS_REMAINING"]` (Ulong), so `key info` shows the signatures left.
+- A private HSS / XMSS / XMSS^MT key is `exportable = false` whatever its flags say.
+- A certificate whose SubjectPublicKeyInfo carries one of the OIDs below lists with that
+  algorithm and parameter set (before, the certificate made the whole listing fail with
+  OpenSSL's "unknown key type").
+
+**Display.** `keys`: the `size/curve` cell shows `ParamSet::name()` when the key has neither
+a size nor a curve. `key info`: a `parameter set` row follows `curve`, only when
+`param_set` is Some (classical layouts are unchanged). `key template` (the full dump)
+reads the nine 3.2 catalog attributes only for post-quantum keys, skips empty values, and
+renders `CKA_PARAMETER_SET` as its `CKP_*` symbol where `catalog::ckp_name` has one.
+Template files and `templates.pkcs11` accept the twelve new class keys (§4.8.2) and
+`CKP_*` symbols.
+
+**Public-key export** (`r2_core::pqc`; OpenSSL is never asked, so this works on any
+OpenSSL): `export_key` of a public key returns a DER SubjectPublicKeyInfo — AlgorithmIdentifier
+with the OID and absent parameters, BIT STRING = the raw public key (`CKA_VALUE`); when
+the token withholds `CKA_VALUE`, its own `CKA_PUBLIC_KEY_INFO` if that parses as the same
+algorithm; else KeyNotExportable "public {algorithm} attributes unreadable on token". An
+ML-KEM / ML-DSA / SLH-DSA key without a known parameter set has no OID and does not export.
+`export` writes it as `pem` (default; "PUBLIC KEY"), `der`, or `raw` (the BIT STRING
+content: the FIPS 203/204/205, RFC 8554 or RFC 8391 public-key encoding).
+
+| algorithm | OID |
+|---|---|
+| ML-KEM-512 / 768 / 1024 | 2.16.840.1.101.3.4.4.1 / .2 / .3 |
+| ML-DSA-44 / 65 / 87 | 2.16.840.1.101.3.4.3.17 / .18 / .19 |
+| SLH-DSA SHA2-128s, 128f, 192s, 192f, 256s, 256f | 2.16.840.1.101.3.4.3.20 … .25 |
+| SLH-DSA SHAKE-128s, 128f, 192s, 192f, 256s, 256f | 2.16.840.1.101.3.4.3.26 … .31 |
+| HSS (id-alg-hss-lms-hashsig) | 1.2.840.113549.1.9.16.3.17 |
+| XMSS / XMSS^MT (RFC 9802) | 1.3.6.1.5.5.7.6.34 / 1.3.6.1.5.5.7.6.35 |
+
+```rust
+// crates/r2-core/src/pqc.rs — post-quantum SPKI codec (pure `der`/`spki`; no OpenSSL)
+pub const OID_HSS: &str = "1.2.840.113549.1.9.16.3.17";
+pub const OID_XMSS: &str = "1.3.6.1.5.5.7.6.34";
+pub const OID_XMSSMT: &str = "1.3.6.1.5.5.7.6.35";
+/// None for a classical algorithm, and for ML-KEM / ML-DSA / SLH-DSA without a parameter
+/// set of that algorithm.
+pub fn spki_oid(algorithm: KeyAlgorithm, param_set: Option<&ParamSet>) -> Option<&'static str> { .. }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqPublicKey { pub algorithm: KeyAlgorithm, pub param_set: Option<ParamSet>, pub raw: Vec<u8> }
+/// None unless `spki_der` is a well-formed SPKI with one of the OIDs above.
+pub fn parse_public_spki(spki_der: &[u8]) -> Option<PqPublicKey> { .. }
+/// KeyNotExportable when `spki_oid` is None.
+pub fn public_spki(algorithm: KeyAlgorithm, param_set: Option<&ParamSet>, raw: &[u8]) -> Result<Vec<u8>> { .. }
+/// Levels and top-level LMS / LM-OTS types of a raw HSS public key (RFC 8554 §6.1).
+pub fn hss_public_params(raw: &[u8]) -> Option<HssParams> { .. }
+/// The parameter set a raw HSS / XMSS / XMSS^MT public key names for itself.
+pub fn raw_public_param_set(algorithm: KeyAlgorithm, raw: &[u8]) -> Option<ParamSet> { .. }
+/// UnsupportedOperation "{algorithm} keys are not supported for {what} yet", hint
+/// "post-quantum keys can be listed, shown, edited and deleted, and their public keys
+/// exported".
+pub fn unsupported(algorithm: KeyAlgorithm, what: &str) -> ConsoleError { .. }
+/// UnsupportedOperation "{algorithm} private keys are stateful and cannot be {what}", hint
+/// "a second copy of the key state lets one-time keys sign twice, which breaks the scheme".
+pub fn stateful_refusal(algorithm: KeyAlgorithm, what: &str) -> ConsoleError { .. }
+```
+
+**Refusals** (every provider, FakeProvider included; nothing reaches the token):
+`pqc::unsupported` for encrypt, decrypt, sign, verify, derive, wrap_key (as wrapping key
+or target) and unwrap_key (`what` = the verb), generation ("generation"), import
+("import"), unwrapping into a post-quantum key ("unwrapping"), private-key export
+("private key export"), `copy` ("copy") and `export --kek` ("wrapping"). For a private
+HSS / XMSS / XMSS^MT key, export, copy and wrap answer `pqc::stateful_refusal`
+("exported", "copied", "wrapped") instead: that refusal is permanent (pqc.md §6.6).
+`generate` and `load` do not offer the algorithms yet.
+
+### 5.22 ML-DSA (r2 addition, §11 D39)
+
+Second step of `pqc.md` (its PR 2): ML-DSA (FIPS 204) keys are generated, loaded, exported
+and used to sign and verify, on the memory provider and on PKCS#11 tokens that implement
+the PKCS#11 3.2 ML-DSA mechanisms. The other post-quantum algorithms stay as §5.21 left
+them (recognised, refused everywhere else).
+
+**Commands.**
+- `generate <provider> ml-dsa [set=44|65|87]` — the parameter set (default `65`, i.e.
+  ML-DSA-65; resolved by `ParamResolver` like `size`/`curve`) goes to the provider as
+  `GenerateRequest.param_set`. Result line: `generated ML-DSA-65 keypair <ref> (public key
+  shares the label/id)`. PKCS#11: both template editors run as for RSA/EC, seeded from
+  `templates.pkcs11.ml_dsa_private` / `ml_dsa_public` when the operator's config has
+  those sections, else from built-in rows (`TemplatesSection::default_template`):
+  private `CKA_TOKEN, CKA_PRIVATE, CKA_SENSITIVE = true`, `CKA_EXTRACTABLE = false`,
+  `CKA_SIGN = true`; public `CKA_TOKEN = true`, `CKA_PRIVATE = false`, `CKA_VERIFY =
+  true`. (`defaults.yaml` cannot carry them: §7 keeps its `templates` block byte-equal to
+  c2's.)
+- `sign` / `verify` offer three operations for ML-DSA keys (§4.6.6 rows 34–39), verify on
+  a public key or a certificate (§5.11):
+  - `ml-dsa` — pure ML-DSA over the message. `context` (0–255 bytes, default empty).
+  - `hash-ml-dsa` — HashML-DSA: the message is hashed first. `hash` (default `sha512`;
+    the ten FIPS 204 pre-hashes, SHAKE128 at 256 bits and SHAKE256 at 512 bits),
+    `context`.
+  - `ml-dsa-extmu` — signs the 64-byte message representative μ. `input=message`
+    (default): r2 computes μ from the public key, `context` and the data, so the result
+    is an ordinary pure ML-DSA signature; `input=mu`: the data IS μ (computed elsewhere;
+    Param "mu must be 64 bytes (got {n})"; a non-empty `context` with it is Param
+    "context applies only with input=message").
+  - Sign rows also take `hedge`: `preferred` (default), `required`, `deterministic`
+    (PKCS#11 3.2 `CKH_HEDGE_PREFERRED` / `CKH_HEDGE_REQUIRED` /
+    `CKH_DETERMINISTIC_REQUIRED`). Memory: `deterministic` signs with rnd = 0³², the
+    other two with 32 fresh bytes from OpenSSL's RNG.
+  - A context longer than 255 bytes is Param "context must be at most 255 bytes (got
+    {n})" on every provider, before any token call.
+- `load` recognises ML-DSA material with `--format auto` (there is no `ml-dsa` hint):
+  unencrypted PKCS#8 (PEM "PRIVATE KEY" or DER; RFC 9881 `seed`, `expandedKey` or
+  `both`), SubjectPublicKeyInfo (PEM "PUBLIC KEY" or DER) and X.509 certificates with an
+  ML-DSA key. A hint naming another algorithm is the usual mismatch error.
+- `export` writes a private key as unencrypted PKCS#8 (`pem` default, `der`); `--password`
+  is refused: Unsupported "password-protected export of ml-dsa private keys is not
+  supported yet". Public keys and certificates export as in §5.21.
+- Still refused for ML-DSA keys, as in §5.21: `copy`, `export --kek`, wrap/unwrap in
+  either role, and encrypted PKCS#8 / PKCS#12 input. CSR and certificate building with an
+  ML-DSA key belong to `pqc.md` PR 7.
+
+**Message representative** (`r2_core::pqc`; shared by both providers, hashing by OpenSSL's
+SHAKE256, which every supported OpenSSL has): μ = SHAKE256(tr ‖ M′, 64) with tr =
+SHAKE256(pk, 64); M′ = `0x00 ‖ len(ctx) ‖ ctx ‖ M` (pure) or `0x01 ‖ len(ctx) ‖ ctx ‖
+OID(hash) ‖ PH(M)` (pre-hash; OID = the DER of the hash's object identifier). The memory
+provider signs and verifies μ for all three operations (`ml-dsa` crate:
+`sign_mu_deterministic` / `sign_mu_randomized` / `verify_mu`), so one code path is checked
+by the NIST vectors of all three modes.
+
+**Memory provider.** `ml-dsa` 0.1.2 (RustCrypto; §4.1.2). A key pair is generated from a
+32-byte seed drawn from OpenSSL's RNG. A private key is stored as its seed (generated
+keys, and imported ones that carried it) or as its expanded key; a file carrying both is
+accepted only when they agree (KeyParse "the ML-DSA seed and expanded key do not belong
+together"). It exports as the `seed` form when the seed is known, else `expandedKey`.
+Seeds and expanded keys are `Zeroizing`. A signature that does not decode (wrong length
+included) verifies as false. Sign needs a private key (Unsupported "sign requires an
+ML-DSA private key"), verify a public key or certificate (Unsupported "verify requires an
+ML-DSA public key or certificate").
+
+**PKCS#11.**
+- Advertising: §4.6.5 (`ML-DSA` ← `CKM_ML_DSA`; `HASH-ML-DSA` ← `CKM_HASH_ML_DSA` or any
+  combined `CKM_HASH_ML_DSA_<hash>`; `ML-DSA-EXTMU` ← vendor `CKM_EXTMU_ML_DSA`
+  0x80000175 beside `CKM_ML_DSA`).
+- Generate: `CKM_ML_DSA_KEY_PAIR_GEN` with `CKA_PARAMETER_SET` (`ParamSet::ckp`) in the
+  public template.
+- Sign / verify parameter: NULL when `hedge` is `preferred` and the context is empty (the
+  3.2 default, which every implementation accepts), else `CK_SIGN_ADDITIONAL_CONTEXT
+  {hedgeVariant, pContext, ulContextLen}` (`MechSpec::SignContext`; verify sends
+  `CKH_HEDGE_PREFERRED`).
+  - `ML-DSA`: `CKM_ML_DSA` over the message.
+  - `HASH-ML-DSA`: the combined `CKM_HASH_ML_DSA_<hash>` over the message when the token
+    lists it; else `CKM_HASH_ML_DSA` with `CK_HASH_SIGN_ADDITIONAL_CONTEXT`
+    (`MechSpec::HashSignContext`, hash = `CKM_SHA224/256/384/512`, `CKM_SHA3_224/256/384/512`)
+    over a digest computed by r2. The SHAKEs have no digest mechanism to name, so they
+    need their combined mechanism: otherwise Unsupported "token lacks HashML-DSA with
+    {hash} for HASH-ML-DSA".
+  - `ML-DSA-EXTMU`: `CKM_EXTMU_ML_DSA` over μ; the context is inside μ, so only a
+    non-default hedge is passed (`SignContext` with an empty context). `input=message`
+    needs the public key to compute μ: the operative object's `CKA_VALUE` when it is a
+    public key, else the `CKK_ML_DSA` public key with the same `CKA_ID`; none →
+    Unsupported "cannot compute mu: no public key of '{ref}' on the token", hint "compute
+    mu outside and sign it with input=mu".
+  - Guards before any token call: an ML-DSA mechanism on another key type → Unsupported
+    "{mechanism} requires an ML-DSA key (got {algorithm} {class})"; another built-in
+    mechanism on an ML-DSA key → Unsupported "mechanism {name} cannot be used with an
+    ml-dsa key" (custom vendor mechanisms are not guarded).
+- Import (`C_CreateObject`): public key = `CKA_PARAMETER_SET` + `CKA_VALUE` (raw key,
+  length checked against the set); private key = `CKA_PARAMETER_SET`, `CKA_SEED` when the
+  file carries the seed, and `CKA_VALUE` = the expanded key — the file's own, else
+  expanded from the seed by `pqc::ml_dsa_expand_seed` (3.2 requires `CKA_VALUE`; most
+  PKCS#8 files carry only the seed); certificate as any other.
+- Export of a private key the token reveals: the `seed` form from `CKA_SEED`, else
+  `expandedKey` from `CKA_VALUE`.
+- A certificate used to verify resolves to the public key sharing its `CKA_ID`, else to a
+  session public key built from its SubjectPublicKeyInfo with `CKA_VERIFY` only (no
+  `CKA_ENCRYPT` / `CKA_WRAP`: a signature-only key type would make the template
+  inconsistent); it is destroyed afterwards (§5.11).
+
+```rust
+// crates/r2-core/src/pqc.rs — ML-DSA additions (PQ2)
+pub const ML_DSA_SEED_LEN: usize = 32;
+pub const MAX_CONTEXT_LEN: usize = 255;
+pub const MU_LEN: usize = 64;
+/// (public key, expanded private key, signature) bytes: 1312/2560/2420 (ML-DSA-44),
+/// 1952/4032/3309 (-65), 2592/4896/4627 (-87); None for any other set.
+pub fn ml_dsa_sizes(param_set: &ParamSet) -> Option<(usize, usize, usize)> { .. }
+/// Manual Debug: key bytes are never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PqPrivateKey {
+    pub param_set: ParamSet,
+    pub seed: Option<Zeroizing<Vec<u8>>>,
+    pub expanded: Option<Zeroizing<Vec<u8>>>,
+}
+/// Ok(None) when `pkcs8_der` is not a PrivateKeyInfo naming an ML-DSA OID (left to the
+/// classical parsers); KeyParse "invalid ML-DSA private key: {detail}" otherwise.
+pub fn parse_private_pkcs8(pkcs8_der: &[u8]) -> Result<Option<PqPrivateKey>> { .. }
+/// RFC 9881 PrivateKeyInfo: `seed [0]`, `expandedKey` OCTET STRING, or `both` SEQUENCE.
+/// Crypto "cannot encode the ML-DSA private key: {detail}".
+pub fn private_pkcs8(param_set: &ParamSet, seed: Option<&[u8]>, expanded: Option<&[u8]>)
+    -> Result<Zeroizing<Vec<u8>>> { .. }
+/// FIPS 204 skEncode of the key pair derived from `seed` (the `ml-dsa` crate).
+pub fn ml_dsa_expand_seed(param_set: &ParamSet, seed: &[u8]) -> Result<Zeroizing<Vec<u8>>> { .. }
+/// DER SubjectPublicKeyInfo of the public half of a parsed ML-DSA private key (seed first,
+/// else the expanded key); `formats::pkcs8_public_spki` uses it for `export --public`.
+pub fn ml_dsa_private_public_spki(key: &PqPrivateKey) -> Result<Vec<u8>> { .. }
+pub const PREHASHES: [&str; 10] = ["sha224", "sha256", "sha384", "sha512", "sha3-224",
+    "sha3-256", "sha3-384", "sha3-512", "shake128", "shake256"];
+/// (DER OBJECT IDENTIFIER TLV, digest length) of a PREHASHES name.
+pub fn prehash_oid(hash: &str) -> Option<(&'static [u8], usize)> { .. }
+pub fn prehash(hash: &str, message: &[u8]) -> Result<Vec<u8>> { .. }
+/// Param "context must be at most 255 bytes (got {n})" (param_name "context").
+pub fn check_context(context: &[u8]) -> Result<()> { .. }
+pub fn ml_dsa_mu(public_raw: &[u8], context: &[u8], message: &[u8]) -> Result<[u8; MU_LEN]> { .. }
+pub fn hash_ml_dsa_mu(public_raw: &[u8], context: &[u8], hash: &str, message: &[u8])
+    -> Result<[u8; MU_LEN]> { .. }
+pub fn hash_ml_dsa_mu_of_digest(public_raw: &[u8], context: &[u8], hash: &str, digest: &[u8])
+    -> Result<[u8; MU_LEN]> { .. }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hedge { Preferred, Required, Deterministic }
+impl Hedge { pub const NAMES: [&'static str; 3]; pub fn ckh(self) -> u64 { .. } }
+// Param readers shared by the providers (absent = the §4.6.6 default):
+pub fn hedge_param(params: &Params) -> Result<Hedge> { .. }
+pub fn context_param(params: &Params) -> Result<&[u8]> { .. }
+pub fn prehash_param(params: &Params) -> Result<String> { .. }
+pub fn extmu_input_is_mu(params: &Params) -> Result<bool> { .. }
+pub fn external_mu(params: &Params, data: &[u8]) -> Result<[u8; MU_LEN]> { .. }
+/// μ of an "ML-DSA" / "HASH-ML-DSA" / "ML-DSA-EXTMU" invocation; Unsupported "mechanism
+/// {name} is not an ML-DSA mechanism".
+pub fn ml_dsa_invocation_mu(mechanism: &str, params: &Params, public_raw: &[u8], data: &[u8])
+    -> Result<[u8; MU_LEN]> { .. }
+```
+
+**Verification.** NIST ACVP sample vectors (FIPS 204; `crates/r2-memory/tests/vectors/`,
+cut by `gen_ml_dsa_vectors.py`): key generation from seed, deterministic signatures and
+verification outcomes for the pure, pre-hash and external-μ modes, all three parameter
+sets; RFC 9881 example keys and certificates; a cross-check of μ against the `ml-dsa`
+crate's own message-level signing. Against a real token: CI job `softhsm-pqc` (§8) runs
+`r2-services` `tests/ml_dsa_softhsm.rs` on SoftHSM `main` built with ML-DSA — token
+signatures verify in memory and back, deterministic signatures are byte-equal on both
+sides, keys and certificates travel as files. That SoftHSM implements `CKM_ML_DSA` only,
+so `HASH-ML-DSA` and `ML-DSA-EXTMU` on PKCS#11 are covered by the FakeBackend alone
+(mechanism and parameter choice) until tried on a Luna.
+
 ## 6. Non-functional requirements
 
 - **Single-threaded invariant**: every cryptoki call happens on the REPL thread. PKCS#11
@@ -8115,7 +8513,12 @@ custom_mechanisms: []      # entry schema: spec §4.8 / example §5.14
   2.6.1 **and** 2.7.0 built from its tag (CMake, `-DENABLE_P11_KIT=OFF -DBUILD_TESTS=OFF`,
   about a minute, cached), because Ubuntu 22.04 and 24.04 both ship 2.6.1, so c2's
   "runner version = SoftHSM version" premise does not hold; the matrix catches the 2.6/2.7
-  EdDSA, AES-KW-PAD, CBC_PAD, ECDSA_SHA* and RSA-AES-KW differences; `msrv` (build with the
+  EdDSA, AES-KW-PAD, CBC_PAD, ECDSA_SHA* and RSA-AES-KW differences; `softhsm-pqc`
+  (§5.22; `scripts/build-softhsm-pqc.sh` builds SoftHSM `main` at a pinned commit with
+  `-DENABLE_MLDSA=ON`, statically linked against a pinned OpenSSL 3.5 with `-Bsymbolic`
+  so it cannot bind to the system libcrypto r2 itself loads; cached; runs only the
+  post-quantum test binary `r2-services` `ml_dsa_softhsm` with `R2_TEST_REQUIRE_ML_DSA=1`,
+  because the classical suite is tied to the released SoftHSM versions); `msrv` (build with the
   pinned toolchain); `coverage` (R13); `terminal` (r2 on a pty: `pty_paste_check.py` and
   `pty_template_panel_check.py`), which replaced R13's `parity` job (it also ran the c2
   harness) when r2 became independent of c2; a release dry-run before sign-off.
@@ -9292,6 +9695,35 @@ one OpenSSL's `X509` decoder accepts). Verified by R6 x509build tests
   r2-console `tests::keys_cmd::test_delete_refused_*`,
   `test_delete_allowed_on_configured_pkcs11_entry`,
   `tests::providers_cmd::test_providers_table_shows_protection`.
+
+**D38 — Post-quantum key recognition (r2 addition; user decision 2026-12-08).**
+- *Description*: c2@408d6f2 lists a PKCS#11 3.2 post-quantum key as `other` with a hex
+  `CKA_KEY_TYPE`, and fails the whole listing on a certificate carrying such a key. r2
+  recognises ML-KEM, ML-DSA, SLH-DSA, HSS, XMSS and XMSS^MT keys (§5.21): algorithm and
+  parameter set in `keys` / `key info`, 3.2 names in the catalogs, public-key export as
+  SPKI or raw. Creating and using them is refused until the later steps of `pqc.md`.
+  `CKK_*`/`CKM_*`/`CKR_*` codes of the §4.5.5 3.2 tables now render by name instead of
+  c2's hex fallback.
+- *Reason*: step 1 of the post-quantum plan (`pqc.md` §9, PR 1).
+- *Verified by*: r2-core `tests/pqc.rs`; r2-pkcs11 `tests::pqc::*`,
+  `tests::catalog::ckk_symbol_falls_back_to_lower_hex`; r2-services
+  `keyexport::post_quantum_*`; r2-console `tests::keys_cmd_objects::test_keys_shows_post_quantum_*`,
+  `test_key_info_shows_the_parameter_set_*`, `test_post_quantum_keys_refuse_*`.
+
+**D39 — ML-DSA (r2 addition; user decision 2026-12-08).**
+- *Description*: c2@408d6f2 has no post-quantum algorithm. r2 generates, loads, exports and
+  uses ML-DSA keys (§5.22): `generate <provider> ml-dsa`, the sign/verify operations
+  `ml-dsa`, `hash-ml-dsa`, `ml-dsa-extmu`, three new canonical mechanism names, a new
+  third-party crate (`ml-dsa`) behind the memory provider, and
+  `GenerateRequest.param_set`. `x509info::cert_facts` recognises post-quantum
+  certificates for every classifier, so `load` accepts ML-DSA certificates on any
+  provider.
+- *Reason*: step 2 of the post-quantum plan (`pqc.md` §9, PR 2).
+- *Verified by*: r2-memory `tests/ml_dsa.rs` (NIST ACVP vectors, RFC 9881 examples);
+  r2-core `tests/pqc.rs` (`ml_dsa::*`, `ml_dsa_seed_expansion_*`); r2-pkcs11
+  `tests::ml_dsa::*`; r2-services `tests/ml_dsa_softhsm.rs` (CI job `softhsm-pqc`),
+  `keyexport::ml_dsa_*`; r2-console `tests::keys_cmd_objects::test_generate_ml_dsa_*`,
+  `test_ml_dsa_*`.
 
 **Resolved without deviation** (recorded so they are not mistaken for gaps):
 

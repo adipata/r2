@@ -67,6 +67,7 @@ fn info(key_class: KeyClass, algorithm: KeyAlgorithm) -> KeyInfo {
         exportable: true,
         attributes: BTreeMap::new(),
         handle: None,
+        param_set: None,
     }
 }
 

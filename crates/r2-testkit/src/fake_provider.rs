@@ -411,6 +411,20 @@ impl FakeProvider {
             exportable,
             attributes,
             handle: Some(state.handle_counter),
+            // a post-quantum key names its set: a public key in its SubjectPublicKeyInfo,
+            // an ML-DSA private key in its PKCS#8
+            param_set: match material.key_class {
+                KeyClass::Public => {
+                    r2_core::pqc::parse_public_spki(&material.data).and_then(|key| key.param_set)
+                }
+                KeyClass::Private if material.algorithm == KeyAlgorithm::MlDsa => {
+                    r2_core::pqc::parse_private_pkcs8(&material.data)
+                        .ok()
+                        .flatten()
+                        .map(|key| key.param_set)
+                }
+                _ => None,
+            },
         };
         let secret = secret.unwrap_or_else(|| material.data.clone());
         state.keys.push(StoredKey {
@@ -533,6 +547,11 @@ impl FakeProvider {
                 "data objects cannot be used for {verb} (§4.3)"
             ))
             .with_hint("data objects hold opaque bytes, not key material — export or copy them"));
+        }
+        if key.algorithm.is_post_quantum()
+            && !(key.algorithm == KeyAlgorithm::MlDsa && matches!(verb, "sign" | "verify"))
+        {
+            return Err(r2_core::pqc::unsupported(key.algorithm, verb));
         }
         if key.algorithm == KeyAlgorithm::Other {
             let key_type = key
@@ -704,6 +723,9 @@ impl FakeProvider {
             ],
         );
         self.require_login()?;
+        if material.algorithm.is_post_quantum() && material.algorithm != KeyAlgorithm::MlDsa {
+            return Err(r2_core::pqc::unsupported(material.algorithm, "import"));
+        }
         if material.algorithm == KeyAlgorithm::Other
             || (material.algorithm == KeyAlgorithm::None && material.key_class != KeyClass::Data)
         {
@@ -746,6 +768,9 @@ impl FakeProvider {
             state.gen_counter
         };
         let resolved_id = self.next_key_id(normalize_id(request.key_id.as_deref()));
+        if algorithm.is_post_quantum() && algorithm != KeyAlgorithm::MlDsa {
+            return Err(r2_core::pqc::unsupported(algorithm, "generation"));
+        }
         if matches!(algorithm, KeyAlgorithm::None | KeyAlgorithm::Other) {
             return Err(ConsoleError::param(
                 format!("cannot generate {} keys", algorithm.as_str()),
@@ -785,7 +810,18 @@ impl FakeProvider {
                 None,
             ));
         }
-        if algorithm == KeyAlgorithm::Rsa {
+        let ml_dsa_set = request
+            .param_set
+            .as_ref()
+            .filter(|set| set.algorithm() == KeyAlgorithm::MlDsa);
+        if algorithm == KeyAlgorithm::MlDsa {
+            if ml_dsa_set.is_none() {
+                return Err(ConsoleError::param(
+                    "an ML-DSA parameter set is required for ml-dsa",
+                    "param_set",
+                ));
+            }
+        } else if algorithm == KeyAlgorithm::Rsa {
             if request.size_bits.is_none() {
                 return Err(ConsoleError::param(
                     "size_bits is required for RSA",
@@ -809,11 +845,25 @@ impl FakeProvider {
             size_bits: request.size_bits,
             label_hint: Some(label.to_owned()),
         };
-        let private_material = half(
-            KeyClass::Private,
-            self.blob(&format!("private|{label}|{seq}"), 64),
-        );
-        let public_material = half(KeyClass::Public, public_data.clone());
+        // An ML-DSA pair is stored in its real encodings (PKCS#8 seed form and
+        // SubjectPublicKeyInfo over fake key bytes), so its parameter set reads back.
+        let (private_data, public_stored) = match (algorithm, ml_dsa_set) {
+            (KeyAlgorithm::MlDsa, Some(set)) => {
+                let seed = self.blob(&format!("private|{label}|{seq}"), 32);
+                let public_len = r2_core::pqc::ml_dsa_sizes(set).map_or(0, |sizes| sizes.0);
+                let raw = self.blob(&format!("public|{label}|{seq}"), public_len);
+                (
+                    r2_core::pqc::private_pkcs8(set, Some(&seed), None)?,
+                    Zeroizing::new(r2_core::pqc::public_spki(algorithm, Some(set), &raw)?),
+                )
+            }
+            _ => (
+                self.blob(&format!("private|{label}|{seq}"), 64),
+                public_data.clone(),
+            ),
+        };
+        let private_material = half(KeyClass::Private, private_data);
+        let public_material = half(KeyClass::Public, public_stored);
         // Both halves checked up front — a collision never leaves a half pair.
         self.ensure_identity_free(
             label,
@@ -825,14 +875,14 @@ impl FakeProvider {
             label,
             request.template.as_ref(),
             resolved_id.clone(),
-            Some(public_data),
+            Some(public_data.clone()),
         );
         self.store_key(
             public_material,
             label,
             request.public_template.as_ref(),
             resolved_id,
-            None,
+            Some(public_data),
         );
         Ok(private_info)
     }

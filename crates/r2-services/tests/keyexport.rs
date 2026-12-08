@@ -610,3 +610,130 @@ fn export_refuses_unmodelled_key_types() {
         Some("objects of unsupported key types can be listed and deleted only")
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// post-quantum keys (pqc.md PR 1): public keys export, private keys do not
+// ---------------------------------------------------------------------------------------
+
+fn pq_public(provider: &FakeProvider) -> (r2_core::keys::KeyInfo, Vec<u8>) {
+    use r2_core::keys::ParamSet;
+    let raw = vec![0x42; 1952];
+    let spki =
+        r2_core::pqc::public_spki(KeyAlgorithm::MlDsa, Some(&ParamSet::MlDsa65), &raw).unwrap();
+    let info = provider.store_key_unchecked(
+        &KeyMaterial::new(KeyAlgorithm::MlDsa, KeyClass::Public, spki.clone()),
+        "sig",
+        None,
+        Some(&[0x01]),
+    );
+    assert_eq!(info.param_set, Some(ParamSet::MlDsa65));
+    (info, spki)
+}
+
+#[test]
+fn post_quantum_public_keys_export_as_pem_der_and_raw() {
+    let provider = hsm();
+    let (info, spki) = pq_public(&provider);
+    let run = |fmt: &str, public: bool| {
+        keyexport::export_bytes(&provider, &info, fmt, public, None)
+            .map(|(payload, resolved)| (payload.to_vec(), resolved))
+    };
+    assert_eq!(run("der", false).unwrap(), (spki.clone(), "der"));
+    let (pem, resolved) = run("auto", false).unwrap();
+    assert_eq!(resolved, "pem");
+    let pem = String::from_utf8(pem).unwrap();
+    assert!(pem.starts_with("-----BEGIN PUBLIC KEY-----\n"), "{pem}");
+    assert_eq!(run("pem", true).unwrap().0, pem.as_bytes());
+    assert_eq!(run("der", true).unwrap().0, spki);
+    // raw = the FIPS 204 public-key encoding itself
+    assert_eq!(run("raw", false).unwrap(), (vec![0x42; 1952], "raw"));
+}
+
+#[test]
+fn post_quantum_private_keys_do_not_export() {
+    let provider = hsm();
+    for (algorithm, message) in [
+        (
+            KeyAlgorithm::MlKem,
+            "ml-kem keys are not supported for private key export yet",
+        ),
+        (
+            KeyAlgorithm::Xmss,
+            "xmss private keys are stateful and cannot be exported",
+        ),
+    ] {
+        let info = provider.store_key_unchecked(
+            &KeyMaterial::new(algorithm, KeyClass::Private, vec![1; 32]),
+            algorithm.as_str(),
+            None,
+            Some(&[0x02]),
+        );
+        for fmt in ["auto", "der", "pem"] {
+            let err = keyexport::export_bytes(&provider, &info, fmt, false, None).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::UnsupportedOperation);
+            assert_eq!(err.message, message);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// ML-DSA private keys (pqc.md PR 2; spec §5.22): PKCS#8 without OpenSSL
+// ---------------------------------------------------------------------------------------
+
+fn ml_dsa_private(provider: &MemoryProvider) -> (r2_core::keys::KeyInfo, Vec<u8>) {
+    let seed: Vec<u8> = (0u8..32).collect();
+    let der = r2_core::pqc::private_pkcs8(&r2_core::keys::ParamSet::MlDsa65, Some(&seed), None)
+        .unwrap()
+        .to_vec();
+    let info = provider
+        .import_key(
+            &KeyMaterial::new(KeyAlgorithm::MlDsa, KeyClass::Private, der.clone()),
+            "sig",
+            None,
+            None,
+        )
+        .unwrap();
+    (info, der)
+}
+
+#[test]
+fn ml_dsa_private_keys_export_as_pkcs8_pem_and_der() {
+    let provider = MemoryProvider::new("mem");
+    let (info, der) = ml_dsa_private(&provider);
+    let run = |fmt: &str| {
+        keyexport::export_bytes(&provider, &info, fmt, false, None)
+            .map(|(payload, resolved)| (payload.to_vec(), resolved))
+    };
+    assert_eq!(run("der").unwrap(), (der.clone(), "der"));
+    let (pem, resolved) = run("auto").unwrap();
+    assert_eq!(resolved, "pem");
+    let pem = String::from_utf8(pem).unwrap();
+    assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----\n"), "{pem}");
+    // what was written loads back as the same key
+    let again = parse_key_material(pem.as_bytes(), KeyHint::Auto, None)
+        .unwrap()
+        .remove(0);
+    assert_eq!(again.algorithm, KeyAlgorithm::MlDsa);
+    assert_eq!(again.data.to_vec(), der);
+    // raw is not a private-key format
+    let err = run("raw").unwrap_err();
+    assert!(matches!(err.kind, ErrorKind::Param { .. }), "{err:?}");
+    // --public gives the SubjectPublicKeyInfo of the pair
+    let (public, _) = keyexport::export_bytes(&provider, &info, "der", true, None).unwrap();
+    let parsed = r2_core::pqc::parse_public_spki(&public).unwrap();
+    assert_eq!(parsed.param_set, Some(r2_core::keys::ParamSet::MlDsa65));
+}
+
+#[test]
+fn ml_dsa_private_keys_do_not_export_under_a_password() {
+    let provider = MemoryProvider::new("mem");
+    let (info, _) = ml_dsa_private(&provider);
+    let password = SecretString::from("pw".to_owned());
+    let err = keyexport::export_bytes(&provider, &info, "pem", false, Some(&password)).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::UnsupportedOperation);
+    assert_eq!(
+        err.message,
+        "password-protected export of ml-dsa private keys is not supported yet"
+    );
+    assert_eq!(err.hint.as_deref(), Some("export without --password"));
+}

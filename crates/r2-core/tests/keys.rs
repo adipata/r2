@@ -350,6 +350,7 @@ fn info(label: &str, key_class: KeyClass, key_id: Option<&[u8]>, handle: Option<
         exportable: true,
         attributes: BTreeMap::new(),
         handle,
+        param_set: None,
     }
 }
 
@@ -430,6 +431,7 @@ fn test_key_info_is_frozen_with_defaults() {
         exportable: true,
         attributes,
         handle: None,
+        param_set: None,
     };
     assert_eq!(info.handle, None);
     assert_eq!(info.attributes["CKA_TOKEN"], AttrValue::Bool(true));

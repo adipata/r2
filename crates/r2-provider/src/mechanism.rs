@@ -17,7 +17,15 @@ pub const ECDH: &str = "ECDH";
 pub const AES_KEY_WRAP: &str = "AES-KEY-WRAP";
 pub const AES_KEY_WRAP_PAD: &str = "AES-KEY-WRAP-PAD";
 pub const RSA_AES_KEY_WRAP: &str = "RSA-AES-KEY-WRAP";
-pub const CANONICAL_MECHANISMS: [&str; 17] = [
+// ---- post-quantum (r2 addition, spec §5.22)
+/// Pure ML-DSA (FIPS 204 ML-DSA.Sign): params `context`, `hedge`.
+pub const ML_DSA: &str = "ML-DSA";
+/// HashML-DSA (FIPS 204 HashML-DSA.Sign): params `hash`, `context`, `hedge`.
+pub const HASH_ML_DSA: &str = "HASH-ML-DSA";
+/// ML-DSA over a caller-computed 64-byte message representative μ (external μ): params
+/// `input`, `context`, `hedge`.
+pub const ML_DSA_EXTMU: &str = "ML-DSA-EXTMU";
+pub const CANONICAL_MECHANISMS: [&str; 20] = [
     AES_ECB,
     AES_CBC,
     AES_CTR,
@@ -35,4 +43,7 @@ pub const CANONICAL_MECHANISMS: [&str; 17] = [
     AES_KEY_WRAP,
     AES_KEY_WRAP_PAD,
     RSA_AES_KEY_WRAP,
+    ML_DSA,
+    HASH_ML_DSA,
+    ML_DSA_EXTMU,
 ];

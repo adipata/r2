@@ -16,6 +16,7 @@ softhsm = []
 r2-provider = { workspace = true }
 r2-core = { workspace = true }
 openssl = { workspace = true }
+ml-dsa = { workspace = true }
 secrecy = { workspace = true }
 zeroize = { workspace = true }
 tracing = { workspace = true }

@@ -106,6 +106,22 @@ pub(crate) fn digest_size(hash_name: &str) -> Result<usize> {
     Ok(message_digest(check_hash(hash_name, "hash")?).size())
 }
 
+/// The CKM that names a HashML-DSA pre-hash in CK_HASH_SIGN_ADDITIONAL_CONTEXT; None for
+/// the SHAKEs (PKCS#11 3.2 has no plain digest mechanism for them) and unknown names.
+pub(crate) fn prehash_ckm(hash_name: &str) -> Option<u64> {
+    Some(crate::ulong_to_u64(match hash_name {
+        "sha224" => sys::CKM_SHA224,
+        "sha256" => sys::CKM_SHA256,
+        "sha384" => sys::CKM_SHA384,
+        "sha512" => sys::CKM_SHA512,
+        "sha3-224" => sys::CKM_SHA3_224,
+        "sha3-256" => sys::CKM_SHA3_256,
+        "sha3-384" => sys::CKM_SHA3_384,
+        "sha3-512" => sys::CKM_SHA3_512,
+        _ => return None,
+    }))
+}
+
 /// `"sha256"` → CKM_SHA256 (the digest-mechanism code).
 pub(crate) fn hash_ckm(hash_name: &str) -> Result<u64> {
     Ok(w(match check_hash(hash_name, "hash")? {

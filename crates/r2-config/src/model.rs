@@ -29,7 +29,7 @@ pub const CONFIG_SECTIONS: [&str; 7] = [
     "cache",
 ];
 /// Class keys of templates.pkcs11 (§7) and of template files (§5.16).
-pub const TEMPLATE_CLASS_KEYS: [&str; 8] = [
+pub const TEMPLATE_CLASS_KEYS: [&str; 20] = [
     "aes",
     "rsa_private",
     "rsa_public",
@@ -38,6 +38,18 @@ pub const TEMPLATE_CLASS_KEYS: [&str; 8] = [
     "certificate",
     "generic_secret",
     "data",
+    "ml_kem_private",
+    "ml_kem_public",
+    "ml_dsa_private",
+    "ml_dsa_public",
+    "slh_dsa_private",
+    "slh_dsa_public",
+    "hss_private",
+    "hss_public",
+    "xmss_private",
+    "xmss_public",
+    "xmssmt_private",
+    "xmssmt_public",
 ];
 
 /// Token: "debug" | "info" | "warning" | "error".
@@ -278,8 +290,38 @@ impl TemplatesSection {
                     value.clone(),
                 ));
             }
+        } else {
+            for (name, value) in builtin_template(class_key) {
+                attrs.push(TemplateAttr::new(
+                    *name,
+                    AttrKind::Bool,
+                    AttrValue::Bool(*value),
+                ));
+            }
         }
         Ok(KeyTemplate::new(attrs))
+    }
+}
+
+/// Built-in rows of the class keys `defaults.yaml` has no section for (spec §5.22; a
+/// `templates.pkcs11.<class key>` section in the operator's config replaces them whole).
+/// The same secure defaults as the classical sections: a token object, private key
+/// sensitive and not extractable, signing only.
+fn builtin_template(class_key: &str) -> &'static [(&'static str, bool)] {
+    match class_key {
+        "ml_dsa_private" => &[
+            ("CKA_TOKEN", true),
+            ("CKA_PRIVATE", true),
+            ("CKA_SENSITIVE", true),
+            ("CKA_EXTRACTABLE", false),
+            ("CKA_SIGN", true),
+        ],
+        "ml_dsa_public" => &[
+            ("CKA_TOKEN", true),
+            ("CKA_PRIVATE", false),
+            ("CKA_VERIFY", true),
+        ],
+        _ => &[],
     }
 }
 
@@ -287,8 +329,9 @@ impl TemplatesSection {
 /// Data → "data"; algorithm None/Other → UnsupportedOperation "{algorithm} {class} objects
 /// have no template class key" (hint "objects of unsupported key types can be listed and
 /// deleted only"); Aes → "aes"; Generic → "generic_secret"; Rsa → "rsa_private" /
-/// "rsa_public"; Ec/EcEdwards/EcMontgomery → "ec_private" / "ec_public" (Private →
-/// "_private", any other class → "_public").
+/// "rsa_public"; Ec/EcEdwards/EcMontgomery → "ec_private" / "ec_public"; MlKem → "ml_kem_…",
+/// MlDsa → "ml_dsa_…", SlhDsa → "slh_dsa_…", Hss → "hss_…", Xmss → "xmss_…", XmssMt →
+/// "xmssmt_…" (Private → "_private", any other class → "_public").
 pub fn template_class_key(key_class: KeyClass, algorithm: KeyAlgorithm) -> Result<&'static str> {
     match (key_class, algorithm) {
         (KeyClass::Certificate, _) => Ok("certificate"),
@@ -298,8 +341,25 @@ pub fn template_class_key(key_class: KeyClass, algorithm: KeyAlgorithm) -> Resul
         (_, KeyAlgorithm::Generic) => Ok("generic_secret"),
         (KeyClass::Private, KeyAlgorithm::Rsa) => Ok("rsa_private"),
         (_, KeyAlgorithm::Rsa) => Ok("rsa_public"),
-        (KeyClass::Private, _) => Ok("ec_private"),
-        (_, _) => Ok("ec_public"),
+        (KeyClass::Private, KeyAlgorithm::MlKem) => Ok("ml_kem_private"),
+        (_, KeyAlgorithm::MlKem) => Ok("ml_kem_public"),
+        (KeyClass::Private, KeyAlgorithm::MlDsa) => Ok("ml_dsa_private"),
+        (_, KeyAlgorithm::MlDsa) => Ok("ml_dsa_public"),
+        (KeyClass::Private, KeyAlgorithm::SlhDsa) => Ok("slh_dsa_private"),
+        (_, KeyAlgorithm::SlhDsa) => Ok("slh_dsa_public"),
+        (KeyClass::Private, KeyAlgorithm::Hss) => Ok("hss_private"),
+        (_, KeyAlgorithm::Hss) => Ok("hss_public"),
+        (KeyClass::Private, KeyAlgorithm::Xmss) => Ok("xmss_private"),
+        (_, KeyAlgorithm::Xmss) => Ok("xmss_public"),
+        (KeyClass::Private, KeyAlgorithm::XmssMt) => Ok("xmssmt_private"),
+        (_, KeyAlgorithm::XmssMt) => Ok("xmssmt_public"),
+        (
+            KeyClass::Private,
+            KeyAlgorithm::Ec | KeyAlgorithm::EcEdwards | KeyAlgorithm::EcMontgomery,
+        ) => Ok("ec_private"),
+        (_, KeyAlgorithm::Ec | KeyAlgorithm::EcEdwards | KeyAlgorithm::EcMontgomery) => {
+            Ok("ec_public")
+        }
     }
 }
 

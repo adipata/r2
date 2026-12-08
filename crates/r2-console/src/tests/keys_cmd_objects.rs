@@ -299,3 +299,245 @@ fn test_delete_data_object() {
     );
     assert_eq!(p.io.prompts(), ["delete mem:note (data)?"]);
 }
+
+// ---------------------------------------------------------------------------------------
+// post-quantum keys are recognised (pqc.md PR 1)
+// ---------------------------------------------------------------------------------------
+
+fn plant_ml_dsa(p: &Pair) {
+    use r2_core::keys::ParamSet;
+    let spki =
+        r2_core::pqc::public_spki(KeyAlgorithm::MlDsa, Some(&ParamSet::MlDsa65), &[0x42; 1952])
+            .unwrap();
+    p.hsm.store_key_unchecked(
+        &KeyMaterial::new(KeyAlgorithm::MlDsa, KeyClass::Public, spki),
+        "sig",
+        None,
+        Some(&[0x01]),
+    );
+    p.hsm.store_key_unchecked(
+        &KeyMaterial::new(KeyAlgorithm::MlDsa, KeyClass::Private, vec![1; 32]),
+        "sig",
+        None,
+        Some(&[0x01]),
+    );
+}
+
+#[test]
+fn test_keys_shows_post_quantum_algorithm_and_parameter_set() {
+    let p = make_pair(&[]);
+    plant_ml_dsa(&p);
+    run_line(&p.ctx, "keys").unwrap();
+    let text = p.io.text();
+    let row = text
+        .lines()
+        .find(|line| line.contains("hsm:sig") && line.contains("public"))
+        .unwrap();
+    assert!(row.contains("ml-dsa") && row.contains("ML-DSA-65"), "{row}");
+}
+
+#[test]
+fn test_key_info_shows_the_parameter_set_only_for_post_quantum_keys() {
+    let p = make_pair(&[]);
+    plant_ml_dsa(&p);
+    run_line(&p.ctx, "key info hsm:sig:pub").unwrap();
+    let text = p.io.text();
+    let row = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("parameter set"))
+        .unwrap();
+    assert!(row.ends_with("ML-DSA-65"), "{row}");
+    let algorithm = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("algorithm"))
+        .unwrap();
+    assert!(algorithm.ends_with("ml-dsa"), "{algorithm}");
+    let classical = make_pair(&[]);
+    classical
+        .mem
+        .import_key(&generic_material(), "mac", None, None)
+        .unwrap();
+    run_line(&classical.ctx, "key info mem:mac").unwrap();
+    assert!(!classical.io.text().contains("parameter set"));
+}
+
+#[test]
+fn test_post_quantum_keys_refuse_crypto_verbs_and_delete_normally() {
+    let p = make_pair(&[]);
+    plant_ml_dsa(&p);
+    let key = p
+        .hsm
+        .find_key(&KeySelector::label("sig").with_class(Some(KeyClass::Private)))
+        .unwrap();
+    // an ML-DSA key signs and verifies (pqc.md PR 2); every other verb still refuses it
+    let err = p
+        .hsm
+        .decrypt(
+            &key,
+            &r2_provider::MechanismInvocation::new("RSA-OAEP", r2_core::params::Params::new()),
+            b"x",
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::UnsupportedOperation);
+    assert_eq!(err.message, "ml-dsa keys are not supported for decrypt yet");
+    p.hsm.delete_key(&key).unwrap();
+    assert_eq!(p.hsm.list_keys().unwrap().len(), 1);
+}
+
+// ---------------------------------------------------------------------------------------
+// ML-DSA (pqc.md PR 2; spec §5.22)
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn test_generate_ml_dsa_defaults_to_ml_dsa_65_on_memory() {
+    let p = make_pair(&[]);
+    run_line(&p.ctx, "generate mem ml-dsa --label sig").unwrap();
+    assert_eq!(
+        p.io.output(),
+        ["generated ML-DSA-65 keypair mem:sig (public key shares the label/id)"]
+    );
+    assert!(p.editor.titles().is_empty()); // memory target: no template editor
+    let keys = p.mem.list_keys().unwrap();
+    assert_eq!(keys.len(), 2);
+    for key in &keys {
+        assert_eq!(key.algorithm, KeyAlgorithm::MlDsa);
+        assert_eq!(key.param_set, Some(r2_core::keys::ParamSet::MlDsa65));
+    }
+}
+
+#[test]
+fn test_generate_ml_dsa_set_param_picks_the_parameter_set() {
+    for (set, name) in [
+        ("44", "ML-DSA-44"),
+        ("65", "ML-DSA-65"),
+        ("87", "ML-DSA-87"),
+    ] {
+        let p = make_pair(&[]);
+        run_line(
+            &p.ctx,
+            &format!("generate mem ml-dsa set={set} --label sig"),
+        )
+        .unwrap();
+        assert_eq!(
+            p.io.output(),
+            [format!(
+                "generated {name} keypair mem:sig (public key shares the label/id)"
+            )]
+        );
+        let key = p
+            .mem
+            .find_key(&KeySelector::label("sig").with_class(Some(KeyClass::Public)));
+        assert_eq!(
+            key.unwrap().param_set.map(|set| set.name()).as_deref(),
+            Some(name)
+        );
+    }
+    let p = make_pair(&[]);
+    let err = run_line(&p.ctx, "generate mem ml-dsa set=99 --label x").unwrap_err();
+    assert!(matches!(err.kind, ErrorKind::Param { .. }), "{err:?}");
+    let err = run_line(&p.ctx, "generate mem ml-dsa size=2048 --label x").unwrap_err();
+    assert_eq!(err.message, "unknown parameter 'size' for generate.ml-dsa");
+    assert!(p.mem.list_keys().unwrap().is_empty());
+}
+
+#[test]
+fn test_generate_ml_dsa_on_pkcs11_edits_both_templates_with_builtin_rows() {
+    let p = make_pair(&[]);
+    run_line(&p.ctx, "generate hsm ml-dsa set=87 --label sig").unwrap();
+    assert_eq!(
+        p.editor.titles(),
+        [
+            "PKCS#11 template — ml-dsa private key 'sig'",
+            "PKCS#11 template — ml-dsa public key 'sig'",
+        ]
+    );
+    let rows = |seed: &r2_core::template::KeyTemplate| -> Vec<(String, String)> {
+        seed.attrs
+            .iter()
+            .map(|attr| (attr.name.clone(), attr.value.render_info()))
+            .collect()
+    };
+    let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+    let seeds = p.editor.seeds();
+    assert_eq!(
+        rows(&seeds[0]),
+        [
+            pair("CKA_CLASS", "CKO_PRIVATE_KEY"),
+            pair("CKA_KEY_TYPE", "CKK_ML_DSA"),
+            pair("CKA_TOKEN", "True"),
+            pair("CKA_PRIVATE", "True"),
+            pair("CKA_SENSITIVE", "True"),
+            pair("CKA_EXTRACTABLE", "False"),
+            pair("CKA_SIGN", "True"),
+        ]
+    );
+    assert_eq!(
+        rows(&seeds[1]),
+        [
+            pair("CKA_CLASS", "CKO_PUBLIC_KEY"),
+            pair("CKA_KEY_TYPE", "CKK_ML_DSA"),
+            pair("CKA_TOKEN", "True"),
+            pair("CKA_PRIVATE", "False"),
+            pair("CKA_VERIFY", "True"),
+        ]
+    );
+    let key = p
+        .hsm
+        .find_key(&KeySelector::label("sig").with_class(Some(KeyClass::Private)))
+        .unwrap();
+    assert_eq!(key.param_set, Some(r2_core::keys::ParamSet::MlDsa87));
+    assert!(!key.exportable);
+}
+
+#[test]
+fn test_generate_ml_dsa_templates_come_from_the_config_when_it_has_them() {
+    let config = crate::testing::make_config(Some(
+        "templates:\n  pkcs11:\n    ml_dsa_private:\n      CKA_TOKEN: false\n      CKA_SIGN: true\n",
+    ));
+    let p = make_pair_with(&[], Some(config), SpyEditor::new());
+    run_line(&p.ctx, "generate hsm ml-dsa --label sig").unwrap();
+    let seeds = p.editor.seeds();
+    let names: Vec<&str> = seeds[0].attrs.iter().map(|a| a.name.as_str()).collect();
+    // the operator's section replaces the built-in rows whole
+    assert_eq!(
+        names,
+        ["CKA_CLASS", "CKA_KEY_TYPE", "CKA_TOKEN", "CKA_SIGN"]
+    );
+    // the public half has no section: built-in rows
+    assert_eq!(seeds[1].attrs.len(), 5);
+}
+
+#[test]
+fn test_ml_dsa_sign_and_verify_offer_the_three_operations() {
+    let p = make_pair(&["1"]);
+    run_line(&p.ctx, "generate mem ml-dsa --label sig").unwrap();
+    run_line(&p.ctx, "ops mem").unwrap();
+    let text = p.io.text();
+    for name in ["ml-dsa", "hash-ml-dsa", "ml-dsa-extmu"] {
+        assert!(text.contains(name), "{name}: {text}");
+    }
+    // each operation runs with its parameters; an unknown hash or hedge is refused
+    for line in [
+        "sign mem:sig ml-dsa hex:00",
+        "sign mem:sig ml-dsa context=hex:0102 hedge=deterministic hex:00",
+        "sign mem:sig hash-ml-dsa hash=sha3-256 hex:00",
+        "sign mem:sig ml-dsa-extmu input=message hex:00",
+    ] {
+        run_line(&p.ctx, line).unwrap_or_else(|err| panic!("{line}: {err:?}"));
+    }
+    for line in [
+        "sign mem:sig ml-dsa hedge=sometimes hex:00",
+        "sign mem:sig hash-ml-dsa hash=md5 hex:00",
+        "sign mem:sig ml-dsa-extmu input=digest hex:00",
+        "verify mem:sig ml-dsa hedge=required hex:00 --sig hex:00",
+    ] {
+        let err = run_line(&p.ctx, line).unwrap_err();
+        assert!(
+            matches!(err.kind, ErrorKind::Param { .. }),
+            "{line}: {err:?}"
+        );
+    }
+    // an RSA operation is not offered for an ML-DSA key
+    let err = run_line(&p.ctx, "sign mem:sig pss hex:00").unwrap_err();
+    assert!(!matches!(err.kind, ErrorKind::Param { .. }), "{err:?}");
+}

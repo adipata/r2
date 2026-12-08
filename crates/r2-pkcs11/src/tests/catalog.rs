@@ -86,5 +86,6 @@ fn ckr_names_and_fallback() {
 fn ckk_symbol_falls_back_to_lower_hex() {
     assert_eq!(ckk_symbol(0x15), "CKK_DES3");
     assert_eq!(ckk_symbol(0x8000_1234), "0x80001234");
-    assert_eq!(ckk_symbol(0x4B), "0x0000004b"); // a cryptoki-sys-only CKK (ML-DSA range)
+    assert_eq!(ckk_symbol(0x4B), "CKK_SLH_DSA"); // a PKCS#11 3.2 name (pqc.md §4)
+    assert_eq!(ckk_symbol(0x4C), "0x0000004c");
 }

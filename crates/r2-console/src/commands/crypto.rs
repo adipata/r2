@@ -692,7 +692,7 @@ impl Command for DeriveCommand {
 
 /// One representative curve per name family (§5.3 curve list) — enough for the builtin
 /// `curves` filters (x25519/x448) and custom per-curve restrictions (c2 `_PROBE_FAMILIES`).
-fn probe_families() -> [(KeyAlgorithm, Vec<Option<Curve>>); 6] {
+fn probe_families() -> [(KeyAlgorithm, Vec<Option<Curve>>); 7] {
     [
         (KeyAlgorithm::Aes, vec![None]),
         (KeyAlgorithm::Generic, vec![None]),
@@ -709,6 +709,7 @@ fn probe_families() -> [(KeyAlgorithm, Vec<Option<Curve>>); 6] {
             KeyAlgorithm::EcMontgomery,
             vec![Some(Curve::X25519), Some(Curve::X448)],
         ),
+        (KeyAlgorithm::MlDsa, vec![None]),
     ]
 }
 
@@ -735,6 +736,7 @@ pub(crate) fn probe_keys(provider_name: &str) -> Vec<KeyInfo> {
                     exportable: true,
                     attributes: BTreeMap::new(),
                     handle: None,
+                    param_set: None,
                 });
             }
         }

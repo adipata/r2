@@ -72,6 +72,7 @@ fn secret_key(provider: &str) -> KeyInfo {
         exportable: true,
         attributes: BTreeMap::new(),
         handle: None,
+        param_set: None,
     }
 }
 
@@ -476,7 +477,7 @@ fn test_default_mechanisms_are_the_canonical_list() {
         .collect();
     assert_eq!(provider.mechanisms(), expected);
     assert!(provider.mechanisms().contains("RSA-AES-KEY-WRAP"));
-    assert_eq!(expected.len(), 17);
+    assert_eq!(expected.len(), 20);
 }
 
 #[test]
