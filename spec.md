@@ -423,6 +423,8 @@ crates/r2-core/               (lib)
   src/catalog.rs              CKA_CATALOG static table (§4.5.5); R0 materializes the
                               table verbatim from §4.5.5                           R5a
   src/keyparse.rs             parse_key_material (§4.4.3)                          R6
+  src/pqc.rs                  post-quantum SPKI codec, OIDs, refusals (§5.21;
+                              r2 addition, no loop)                                —
   src/x509build.rs            self-signed cert, CSR (+ RFC 4514 subject parser),
                               PKCS#12 build (§4.4.4)                               R6
   src/x509info.rs             rfc4514_string, certificate_details, cert_attributes,
@@ -1202,7 +1204,8 @@ impl fmt::Display for KeyClass { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fm
 /// Exact tokens only; anything else → Generic "unknown key class {s!r}".
 impl FromStr for KeyClass { type Err = ConsoleError; fn from_str(s: &str) -> Result<Self> { .. } }
 
-/// Token: "aes" | "rsa" | "ec" | "ec-edwards" | "ec-montgomery" | "generic" | "none" | "other".
+/// Token: "aes" | "rsa" | "ec" | "ec-edwards" | "ec-montgomery" | "generic" | "ml-kem" |
+/// "ml-dsa" | "slh-dsa" | "hss" | "xmss" | "xmssmt" | "none" | "other".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum KeyAlgorithm {
     Aes,
@@ -1215,6 +1218,15 @@ pub enum KeyAlgorithm {
     EcMontgomery,
     /// CKK_GENERIC_SECRET (HMAC keys); CKK_SHA*_HMAC key types fold here on read.
     Generic,
+    /// The post-quantum key types of PKCS#11 3.2 (§5.21): CKK_ML_KEM (FIPS 203), CKK_ML_DSA
+    /// (FIPS 204), CKK_SLH_DSA (FIPS 205), CKK_HSS (RFC 8554), CKK_XMSS and CKK_XMSSMT
+    /// (RFC 8391). Recognised, not yet created or operated on (§5.21).
+    MlKem,
+    MlDsa,
+    SlhDsa,
+    Hss,
+    Xmss,
+    XmssMt,
     /// Data objects carry no algorithm. Always written qualified (`KeyAlgorithm::None`).
     None,
     /// PKCS#11 key type r2 cannot model — listing/info/delete/edit only, never operated on.
@@ -1225,17 +1237,79 @@ impl KeyAlgorithm {
     pub fn as_str(self) -> &'static str { .. }
     /// e.g. "KeyAlgorithm.EC_EDWARDS" (FakeProvider call log).
     pub fn py_name(self) -> &'static str { .. }
-    /// CKK_AES, CKK_RSA, CKK_EC, CKK_EC_EDWARDS, CKK_EC_MONTGOMERY, CKK_GENERIC_SECRET;
-    /// None for `None`/`Other`.
+    /// CKK_AES, CKK_RSA, CKK_EC, CKK_EC_EDWARDS, CKK_EC_MONTGOMERY, CKK_GENERIC_SECRET,
+    /// CKK_ML_KEM, CKK_ML_DSA, CKK_SLH_DSA, CKK_HSS, CKK_XMSS, CKK_XMSSMT; None for
+    /// `None`/`Other`.
     pub fn ckk_symbol(self) -> Option<&'static str> { .. }
-    /// False for `None` and `Other` (c2 NON_CREATABLE_ALGORITHMS).
+    /// False for `None` and `Other` (c2 NON_CREATABLE_ALGORITHMS). True for the
+    /// post-quantum algorithms although no provider creates them yet (§5.21).
     pub fn is_creatable(self) -> bool { .. }
     /// Ec | EcEdwards | EcMontgomery (the keyparse "ec" hint family).
     pub fn is_ec_family(self) -> bool { .. }
+    /// MlKem | MlDsa | SlhDsa | Hss | Xmss | XmssMt.
+    pub fn is_post_quantum(self) -> bool { .. }
+    /// Hss | Xmss | XmssMt: each signature uses up a one-time key, so the private key
+    /// carries state and is never exported, copied or wrapped (§5.21).
+    pub fn is_stateful(self) -> bool { .. }
 }
 impl fmt::Display for KeyAlgorithm { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { .. } }
 /// Exact tokens only; anything else → Generic "unknown key algorithm {s!r}".
 impl FromStr for KeyAlgorithm { type Err = ConsoleError; fn from_str(s: &str) -> Result<Self> { .. } }
+
+/// The twelve SLH-DSA parameter sets of FIPS 205, in CKP_SLH_DSA_* order (values 1..=12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SlhDsaSet {
+    Sha2_128s, Shake128s, Sha2_128f, Shake128f, Sha2_192s, Shake192s,
+    Sha2_192f, Shake192f, Sha2_256s, Shake256s, Sha2_256f, Shake256f,
+}
+impl SlhDsaSet {
+    /// CKP order: `ALL[i]` has CKA_PARAMETER_SET value `i + 1`.
+    pub const ALL: [SlhDsaSet; 12] = [ .. ];
+    /// "SHA2-128s" … "SHAKE-256f" (the FIPS 205 name without its "SLH-DSA-" prefix).
+    pub fn as_str(self) -> &'static str { .. }
+}
+
+/// Shape of an HSS key (RFC 8554): the number of levels and the LMS / LM-OTS type of each
+/// level, as the IANA "Leighton-Micali Signatures" registry numbers (RFC 8554, RFC 9858).
+/// A public key names only its top level, so `lms_types`/`lmots_types` then hold one entry
+/// whatever `levels` is; a PKCS#11 private key holds one entry per level.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HssParams { pub levels: u32, pub lms_types: Vec<u32>, pub lmots_types: Vec<u32> }
+
+/// A post-quantum parameter set (§5.21). ML-KEM, ML-DSA and SLH-DSA sets are the PKCS#11
+/// 3.2 CKP_* values; XMSS and XMSS^MT sets are the parameter-set identifiers of RFC 8391 /
+/// SP 800-208 (which is also what CKA_PARAMETER_SET holds); HSS has no single identifier.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ParamSet {
+    MlKem512, MlKem768, MlKem1024,
+    MlDsa44, MlDsa65, MlDsa87,
+    SlhDsa(SlhDsaSet),
+    Hss(HssParams),
+    Xmss(u32),
+    XmssMt(u32),
+}
+impl ParamSet {
+    pub fn algorithm(&self) -> KeyAlgorithm { .. }
+    /// The CKA_PARAMETER_SET value: 1..=3 for ML-KEM and ML-DSA, 1..=12 for SLH-DSA, the
+    /// identifier for XMSS / XMSS^MT; None for HSS.
+    pub fn ckp(&self) -> Option<u64> { .. }
+    /// Inverse of `ckp` for `algorithm` (the same number means different sets per key
+    /// type). None for a value r2 has no name for, for HSS and for classical algorithms.
+    pub fn from_ckp(algorithm: KeyAlgorithm, value: u64) -> Option<ParamSet> { .. }
+    /// The display name: "ML-KEM-768", "ML-DSA-65", "SLH-DSA-SHA2-128s", "XMSS-SHA2_10_256",
+    /// "XMSSMT-SHA2_20/2_256", and for HSS "HSS L<levels> H<h>[,<h>…]/W<w>[,<w>…]" (one
+    /// cell when every level agrees; a non-default hash appends " SHA256-192",
+    /// " SHAKE256-256" or " SHAKE256-192"). Unknown ids render as "0x…".
+    pub fn name(&self) -> String { .. }
+}
+impl fmt::Display for ParamSet { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { .. } }
+/// (hash tag, tree height) of an LMS type; (hash tag, Winternitz width) of an LM-OTS type
+/// (RFC 8554, RFC 9858). None for an unassigned number.
+pub fn lms_type_info(lms_type: u32) -> Option<(&'static str, u32)> { .. }
+pub fn lmots_type_info(lmots_type: u32) -> Option<(&'static str, u32)> { .. }
+/// Name of an XMSS (`multi_tree` false: ids 1..=0x15) or XMSS^MT (ids 1..=0x38) parameter
+/// set of RFC 8391 / SP 800-208; None for an unassigned id.
+pub fn xmss_set_name(id: u32, multi_tree: bool) -> Option<String> { .. }
 
 /// Curve names (c2 `curve: str`). Token: "p256" "p384" "p521" "ed25519" "ed448" "x25519"
 /// "x448". `Other(name)` exists only for parity with c2's keyparse/memory classifier, which
@@ -1312,6 +1386,10 @@ pub struct KeyInfo {
     /// Pkcs11Provider to re-target the EXACT object among same-label/id/class twins (no
     /// unique match → AmbiguousKey, never a silent first match). Memory: None.
     pub handle: Option<u64>,
+    /// Parameter set of a post-quantum key or of a certificate carrying one (§5.21); None
+    /// for every classical object, and for a post-quantum key whose set the token
+    /// withholds or r2 has no name for.
+    pub param_set: Option<ParamSet>,
 }
 
 /// Parsed key material in a §4.3 canonical format. `Debug` is implemented by hand and
@@ -1900,6 +1978,10 @@ pub struct CertFacts {
     pub serial_der: Vec<u8>,
     /// First CN of the subject, UTF-8 (`label_hint`).
     pub subject_cn: Option<String>,
+    /// Parameter set of an embedded post-quantum key. `cert_facts` recognises such a key
+    /// (`pqc::parse_public_spki`, before OpenSSL sees it) under `Classifier::Pkcs11` only;
+    /// `spki_der` is then the certificate's own SPKI bytes (§5.21).
+    pub param_set: Option<ParamSet>,
 }
 
 /// Which of c2's two key classifiers a caller mirrors.
@@ -2800,6 +2882,11 @@ pub const CKA_CATALOG: &[CatalogEntry] = &[
     e("CKA_KEY_GEN_MECHANISM", 0x0166, U), e("CKA_MODIFIABLE", 0x0170, B), e("CKA_COPYABLE", 0x0171, B),
     e("CKA_DESTROYABLE", 0x0172, B), e("CKA_EC_PARAMS", 0x0180, Y), e("CKA_EC_POINT", 0x0181, Y),
     e("CKA_ALWAYS_AUTHENTICATE", 0x0202, B), e("CKA_WRAP_WITH_TRUSTED", 0x0210, B),
+    // PKCS#11 3.2 post-quantum attributes (r2 addition, §5.21), after c2's 58
+    e("CKA_HSS_LEVELS", 0x0617, U), e("CKA_HSS_LMS_TYPE", 0x0618, U), e("CKA_HSS_LMOTS_TYPE", 0x0619, U),
+    e("CKA_HSS_LMS_TYPES", 0x061A, Y), e("CKA_HSS_LMOTS_TYPES", 0x061B, Y),
+    e("CKA_HSS_KEYS_REMAINING", 0x061C, U), e("CKA_PARAMETER_SET", 0x061D, U),
+    e("CKA_ENCAPSULATE", 0x0633, B), e("CKA_DECAPSULATE", 0x0634, B),
 ];
 
 /// Lookup by name: `CKA_CATALOG.iter().find(|e| e.name == name)` (R0 mandated body).
@@ -2816,9 +2903,14 @@ one-attribute read path it is just a native-endian CK_ULONG (no special casing n
 use std::borrow::Cow;
 pub use r2_core::catalog::{cka, cka_by_code, CatalogEntry, CKA_CATALOG};
 
-/// Value of a `CKO_`/`CKK_`/`CKC_`/`CKM_` name in PyKCS11's dicts (symbolic template ULONGs
-/// resolve here); None for any other name (→ Param at conversion, §4.7).
+/// Value of a `CKO_`/`CKK_`/`CKC_`/`CKM_` name in PyKCS11's dicts, or of a PKCS#11 3.2
+/// `CKK_`/`CKM_`/`CKP_` name of the §5.21 tables (symbolic template ULONGs resolve here);
+/// None for any other name (→ Param at conversion, §4.7).
 pub fn symbol_value(name: &str) -> Option<u64> { .. }
+/// The `CKP_ML_KEM_*` / `CKP_ML_DSA_*` / `CKP_SLH_DSA_*` name of a CKA_PARAMETER_SET value
+/// of key type `ckk` (the values overlap across key types); None for any other key type or
+/// value (§5.21).
+pub fn ckp_name(ckk: u64, value: u64) -> Option<&'static str> { .. }
 /// Reverse maps = PyKCS11's value→name entries (its alias choice, e.g. 0x3 → "CKK_EC").
 pub fn cko_name(code: u64) -> Option<&'static str> { .. }
 pub fn ckk_name(code: u64) -> Option<&'static str> { .. }
@@ -2840,6 +2932,14 @@ CKR_TOKEN_NOT_INITIALIZED; 11 more CKK such as CKK_ML_DSA; 55 more CKM; CKO_TRUS
 CKO_VALIDATION / CKO_VENDOR_DEFINED) and serves only as a numeric cross-check: codes that
 PyKCS11 cannot name render with c2's fallbacks (`CKR_0x%08X`, `0x%08x`), so error texts,
 `CKA_KEY_TYPE` cells and template dumps stay identical to c2's and stay loadable by c2.
+
+r2 addition (§5.21): hand-written PKCS#11 3.2 tables follow the generated ones in
+`catalog.rs` and are consulted after them — 6 CKK (`CKK_HSS` 0x46, `CKK_XMSS` 0x47,
+`CKK_XMSSMT` 0x48, `CKK_ML_KEM` 0x49, `CKK_ML_DSA` 0x4A, `CKK_SLH_DSA` 0x4B), 34 CKM (the
+HSS, XMSS, XMSS^MT, ML-KEM, ML-DSA incl. `CKM_HASH_ML_DSA*` and SLH-DSA incl.
+`CKM_HASH_SLH_DSA*` mechanisms), 18 CKP parameter sets and 2 CKR (`CKR_KEY_EXHAUSTED`
+0x203, `CKR_PARAMETER_SET_NOT_SUPPORTED` 0x209). None of their codes or names is in a
+PyKCS11 table, so the generated tables are unchanged.
 
 #### 4.5.6 PKCS#11 backend seam (`r2_pkcs11::backend`, crate-private, R5a)
 
@@ -3781,8 +3881,11 @@ use crate::yaml::Value;
 /// r2 addition of §5.19, appended after c2's six.
 pub const CONFIG_SECTIONS: [&str; 7] = ["app", "ui", "providers", "softhsm", "templates", "custom_mechanisms", "cache"];
 /// Class keys of templates.pkcs11 (§7) and of template files (§5.16).
-pub const TEMPLATE_CLASS_KEYS: [&str; 8] =
-    ["aes", "rsa_private", "rsa_public", "ec_private", "ec_public", "certificate", "generic_secret", "data"];
+/// The twelve post-quantum keys are the r2 addition of §5.21, appended after c2's eight.
+pub const TEMPLATE_CLASS_KEYS: [&str; 20] =
+    ["aes", "rsa_private", "rsa_public", "ec_private", "ec_public", "certificate", "generic_secret", "data",
+     "ml_kem_private", "ml_kem_public", "ml_dsa_private", "ml_dsa_public", "slh_dsa_private", "slh_dsa_public",
+     "hss_private", "hss_public", "xmss_private", "xmss_public", "xmssmt_private", "xmssmt_public"];
 
 /// Token: "debug" | "info" | "warning" | "error".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3897,8 +4000,9 @@ impl TemplatesSection {
 /// Data → "data"; algorithm None/Other → UnsupportedOperation "{algorithm} {class} objects
 /// have no template class key" (hint "objects of unsupported key types can be listed and
 /// deleted only"); Aes → "aes"; Generic → "generic_secret"; Rsa → "rsa_private" /
-/// "rsa_public"; Ec/EcEdwards/EcMontgomery → "ec_private" / "ec_public" (Private →
-/// "_private", any other class → "_public").
+/// "rsa_public"; Ec/EcEdwards/EcMontgomery → "ec_private" / "ec_public"; MlKem → "ml_kem_*",
+/// MlDsa → "ml_dsa_*", SlhDsa → "slh_dsa_*", Hss → "hss_*", Xmss → "xmss_*", XmssMt →
+/// "xmssmt_*" (Private → "_private", any other class → "_public").
 pub fn template_class_key(key_class: KeyClass, algorithm: KeyAlgorithm) -> Result<&'static str> { .. }
 
 /// YAML param entry of a custom mechanism; converted 1:1 into a ParamSpec by r2-ops.
@@ -7687,6 +7791,96 @@ the multi-match `matches` table: UnsupportedOperation `delete refused: provider 
 is protected`, hint `set protected: false on this provider in r2.yaml to allow destructive
 actions`. The `providers` table gains a last column `protected` (`yes`/`no`).
 
+### 5.21 Post-quantum keys: recognition (r2 addition, §11 D38)
+
+First step of `pqc.md` (its PR 1). r2 **recognises** the post-quantum keys of PKCS#11 3.2
+— ML-KEM, ML-DSA, SLH-DSA, HSS, XMSS and XMSS^MT — on a PKCS#11 token: it lists them,
+shows them, edits and dumps their attributes, deletes them and exports their public keys.
+It does not yet create them or operate with them; that comes per algorithm in the later
+steps of `pqc.md`. The memory provider holds no post-quantum key yet.
+
+**Model.** `KeyAlgorithm` gains `MlKem`, `MlDsa`, `SlhDsa`, `Hss`, `Xmss`, `XmssMt`;
+`KeyInfo.param_set` and `CertFacts.param_set` carry the `ParamSet` (§4.3, §4.4.5).
+`size_bits` and `curve` are None for these keys.
+
+**Reading (PKCS#11).** CKA_KEY_TYPE maps to the algorithm. The parameter set costs a
+second batched attribute read, made only for an object whose key type is post-quantum, so
+a token without such keys never sees a 3.2 attribute type (`keys`, `key info`, the cache
+loader of §5.19):
+- ML-KEM, ML-DSA, SLH-DSA, XMSS, XMSS^MT: `CKA_PARAMETER_SET` → `ParamSet::from_ckp`. A
+  value r2 has no name for leaves `param_set` None and is kept as
+  `attributes["CKA_PARAMETER_SET"]` (Ulong).
+- HSS: `CKA_HSS_LEVELS` and `CKA_HSS_LMS_TYPES` / `CKA_HSS_LMOTS_TYPES` (CK_ULONG arrays;
+  a private key), else `CKA_HSS_LMS_TYPE` / `CKA_HSS_LMOTS_TYPE` (a public key) →
+  `ParamSet::Hss`. `CKA_HSS_KEYS_REMAINING`, when the token returns it, is
+  `attributes["CKA_HSS_KEYS_REMAINING"]` (Ulong), so `key info` shows the signatures left.
+- A private HSS / XMSS / XMSS^MT key is `exportable = false` whatever its flags say.
+- A certificate whose SubjectPublicKeyInfo carries one of the OIDs below lists with that
+  algorithm and parameter set (before, the certificate made the whole listing fail with
+  OpenSSL's "unknown key type").
+
+**Display.** `keys`: the `size/curve` cell shows `ParamSet::name()` when the key has neither
+a size nor a curve. `key info`: a `parameter set` row follows `curve`, only when
+`param_set` is Some (classical layouts are unchanged). `key template` (the full dump)
+reads the nine 3.2 catalog attributes only for post-quantum keys, skips empty values, and
+renders `CKA_PARAMETER_SET` as its `CKP_*` symbol where `catalog::ckp_name` has one.
+Template files and `templates.pkcs11` accept the twelve new class keys (§4.8.2) and
+`CKP_*` symbols.
+
+**Public-key export** (`r2_core::pqc`; OpenSSL is never asked, so this works on any
+OpenSSL): `export_key` of a public key returns a DER SubjectPublicKeyInfo — AlgorithmIdentifier
+with the OID and absent parameters, BIT STRING = the raw public key (`CKA_VALUE`); when
+the token withholds `CKA_VALUE`, its own `CKA_PUBLIC_KEY_INFO` if that parses as the same
+algorithm; else KeyNotExportable "public {algorithm} attributes unreadable on token". An
+ML-KEM / ML-DSA / SLH-DSA key without a known parameter set has no OID and does not export.
+`export` writes it as `pem` (default; "PUBLIC KEY"), `der`, or `raw` (the BIT STRING
+content: the FIPS 203/204/205, RFC 8554 or RFC 8391 public-key encoding).
+
+| algorithm | OID |
+|---|---|
+| ML-KEM-512 / 768 / 1024 | 2.16.840.1.101.3.4.4.1 / .2 / .3 |
+| ML-DSA-44 / 65 / 87 | 2.16.840.1.101.3.4.3.17 / .18 / .19 |
+| SLH-DSA SHA2-128s, 128f, 192s, 192f, 256s, 256f | 2.16.840.1.101.3.4.3.20 … .25 |
+| SLH-DSA SHAKE-128s, 128f, 192s, 192f, 256s, 256f | 2.16.840.1.101.3.4.3.26 … .31 |
+| HSS (id-alg-hss-lms-hashsig) | 1.2.840.113549.1.9.16.3.17 |
+| XMSS / XMSS^MT (RFC 9802) | 1.3.6.1.5.5.7.6.34 / 1.3.6.1.5.5.7.6.35 |
+
+```rust
+// crates/r2-core/src/pqc.rs — post-quantum SPKI codec (pure `der`/`spki`; no OpenSSL)
+pub const OID_HSS: &str = "1.2.840.113549.1.9.16.3.17";
+pub const OID_XMSS: &str = "1.3.6.1.5.5.7.6.34";
+pub const OID_XMSSMT: &str = "1.3.6.1.5.5.7.6.35";
+/// None for a classical algorithm, and for ML-KEM / ML-DSA / SLH-DSA without a parameter
+/// set of that algorithm.
+pub fn spki_oid(algorithm: KeyAlgorithm, param_set: Option<&ParamSet>) -> Option<&'static str> { .. }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqPublicKey { pub algorithm: KeyAlgorithm, pub param_set: Option<ParamSet>, pub raw: Vec<u8> }
+/// None unless `spki_der` is a well-formed SPKI with one of the OIDs above.
+pub fn parse_public_spki(spki_der: &[u8]) -> Option<PqPublicKey> { .. }
+/// KeyNotExportable when `spki_oid` is None.
+pub fn public_spki(algorithm: KeyAlgorithm, param_set: Option<&ParamSet>, raw: &[u8]) -> Result<Vec<u8>> { .. }
+/// Levels and top-level LMS / LM-OTS types of a raw HSS public key (RFC 8554 §6.1).
+pub fn hss_public_params(raw: &[u8]) -> Option<HssParams> { .. }
+/// The parameter set a raw HSS / XMSS / XMSS^MT public key names for itself.
+pub fn raw_public_param_set(algorithm: KeyAlgorithm, raw: &[u8]) -> Option<ParamSet> { .. }
+/// UnsupportedOperation "{algorithm} keys are not supported for {what} yet", hint
+/// "post-quantum keys can be listed, shown, edited and deleted, and their public keys
+/// exported".
+pub fn unsupported(algorithm: KeyAlgorithm, what: &str) -> ConsoleError { .. }
+/// UnsupportedOperation "{algorithm} private keys are stateful and cannot be {what}", hint
+/// "a second copy of the key state lets one-time keys sign twice, which breaks the scheme".
+pub fn stateful_refusal(algorithm: KeyAlgorithm, what: &str) -> ConsoleError { .. }
+```
+
+**Refusals** (every provider, FakeProvider included; nothing reaches the token):
+`pqc::unsupported` for encrypt, decrypt, sign, verify, derive, wrap_key (as wrapping key
+or target) and unwrap_key (`what` = the verb), generation ("generation"), import
+("import"), unwrapping into a post-quantum key ("unwrapping"), private-key export
+("private key export"), `copy` ("copy") and `export --kek` ("wrapping"). For a private
+HSS / XMSS / XMSS^MT key, export, copy and wrap answer `pqc::stateful_refusal`
+("exported", "copied", "wrapped") instead: that refusal is permanent (pqc.md §6.6).
+`generate` and `load` do not offer the algorithms yet.
+
 ## 6. Non-functional requirements
 
 - **Single-threaded invariant**: every cryptoki call happens on the REPL thread. PKCS#11
@@ -9292,6 +9486,20 @@ one OpenSSL's `X509` decoder accepts). Verified by R6 x509build tests
   r2-console `tests::keys_cmd::test_delete_refused_*`,
   `test_delete_allowed_on_configured_pkcs11_entry`,
   `tests::providers_cmd::test_providers_table_shows_protection`.
+
+**D38 — Post-quantum key recognition (r2 addition; user decision 2026-12-08).**
+- *Description*: c2@408d6f2 lists a PKCS#11 3.2 post-quantum key as `other` with a hex
+  `CKA_KEY_TYPE`, and fails the whole listing on a certificate carrying such a key. r2
+  recognises ML-KEM, ML-DSA, SLH-DSA, HSS, XMSS and XMSS^MT keys (§5.21): algorithm and
+  parameter set in `keys` / `key info`, 3.2 names in the catalogs, public-key export as
+  SPKI or raw. Creating and using them is refused until the later steps of `pqc.md`.
+  `CKK_*`/`CKM_*`/`CKR_*` codes of the §4.5.5 3.2 tables now render by name instead of
+  c2's hex fallback.
+- *Reason*: step 1 of the post-quantum plan (`pqc.md` §9, PR 1).
+- *Verified by*: r2-core `tests/pqc.rs`; r2-pkcs11 `tests::pqc::*`,
+  `tests::catalog::ckk_symbol_falls_back_to_lower_hex`; r2-services
+  `keyexport::post_quantum_*`; r2-console `tests::keys_cmd_objects::test_keys_shows_post_quantum_*`,
+  `test_key_info_shows_the_parameter_set_*`, `test_post_quantum_keys_refuse_*`.
 
 **Resolved without deviation** (recorded so they are not mistaken for gaps):
 

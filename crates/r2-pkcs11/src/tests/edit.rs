@@ -870,6 +870,7 @@ fn edit_surfaces_need_a_login() {
         exportable: false,
         attributes: BTreeMap::new(),
         handle: None,
+        param_set: None,
     };
     for err in [
         provider.read_key_template(&info).unwrap_err(),

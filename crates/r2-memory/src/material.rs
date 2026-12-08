@@ -76,6 +76,9 @@ fn check_declared(declared: KeyAlgorithm, parsed: KeyAlgorithm) -> Result<()> {
 
 /// Parse canonical §4.3 bytes; KeyParse on anything non-canonical (c2 `_parse_material`).
 pub(crate) fn parse_material(material: &KeyMaterial) -> Result<Parsed> {
+    if material.algorithm.is_post_quantum() {
+        return Err(r2_core::pqc::unsupported(material.algorithm, "import"));
+    }
     let data: &[u8] = &material.data;
     match material.key_class {
         KeyClass::Secret => parse_secret(material.algorithm, data),

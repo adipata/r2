@@ -12,6 +12,7 @@ pub mod io;
 pub mod keyparse;
 pub mod keys;
 pub mod params;
+pub mod pqc;
 pub mod render;
 pub mod runtime;
 pub mod template;

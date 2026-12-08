@@ -545,6 +545,13 @@ pub fn refuse_non_wrappable(key: &KeyInfo) -> r2_core::Result<()> {
             "public keys, certificates and data objects export as plain material — drop --kek",
         ));
     }
+    if key.algorithm.is_post_quantum() {
+        return Err(if key.algorithm.is_stateful() {
+            r2_core::pqc::stateful_refusal(key.algorithm, "wrapped")
+        } else {
+            r2_core::pqc::unsupported(key.algorithm, "wrapping")
+        });
+    }
     if key.algorithm == KeyAlgorithm::Other {
         let key_type = key
             .attributes

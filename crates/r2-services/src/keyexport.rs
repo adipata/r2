@@ -8,6 +8,7 @@ use std::path::Path;
 use r2_core::error::ConsoleError;
 use r2_core::formats::{self, Encoding};
 use r2_core::keys::{KeyAlgorithm, KeyClass, KeyInfo};
+use r2_core::pqc;
 use r2_core::runtime::timed;
 use r2_core::template::AttrValue;
 use r2_core::text::{os_error_text, py_repr};
@@ -163,6 +164,30 @@ pub fn export_bytes(
     }
     if public {
         return export_public(provider, key, fmt);
+    }
+    if key.algorithm.is_post_quantum() {
+        match key.key_class {
+            KeyClass::Private if key.algorithm.is_stateful() => {
+                return Err(pqc::stateful_refusal(key.algorithm, "exported"));
+            }
+            KeyClass::Private => {
+                return Err(pqc::unsupported(key.algorithm, "private key export"));
+            }
+            KeyClass::Public if fmt == "raw" => {
+                // the raw encoding of FIPS 203/204/205, RFC 8554 and RFC 8391: the
+                // SubjectPublicKeyInfo BIT STRING content (pqc.md §6.5)
+                let spki = timed(|| provider.export_key(key))?.data;
+                let parsed = pqc::parse_public_spki(&spki).ok_or_else(|| {
+                    ConsoleError::key_parse(format!(
+                        "'{}' did not export as a {} public key",
+                        key.key_ref.display(),
+                        key.algorithm.as_str()
+                    ))
+                })?;
+                return Ok((Zeroizing::new(parsed.raw), "raw"));
+            }
+            _ => {}
+        }
     }
 
     if matches!(key.key_class, KeyClass::Secret | KeyClass::Data) {

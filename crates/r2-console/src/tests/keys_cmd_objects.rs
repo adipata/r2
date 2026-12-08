@@ -299,3 +299,86 @@ fn test_delete_data_object() {
     );
     assert_eq!(p.io.prompts(), ["delete mem:note (data)?"]);
 }
+
+// ---------------------------------------------------------------------------------------
+// post-quantum keys are recognised (pqc.md PR 1)
+// ---------------------------------------------------------------------------------------
+
+fn plant_ml_dsa(p: &Pair) {
+    use r2_core::keys::ParamSet;
+    let spki =
+        r2_core::pqc::public_spki(KeyAlgorithm::MlDsa, Some(&ParamSet::MlDsa65), &[0x42; 1952])
+            .unwrap();
+    p.hsm.store_key_unchecked(
+        &KeyMaterial::new(KeyAlgorithm::MlDsa, KeyClass::Public, spki),
+        "sig",
+        None,
+        Some(&[0x01]),
+    );
+    p.hsm.store_key_unchecked(
+        &KeyMaterial::new(KeyAlgorithm::MlDsa, KeyClass::Private, vec![1; 32]),
+        "sig",
+        None,
+        Some(&[0x01]),
+    );
+}
+
+#[test]
+fn test_keys_shows_post_quantum_algorithm_and_parameter_set() {
+    let p = make_pair(&[]);
+    plant_ml_dsa(&p);
+    run_line(&p.ctx, "keys").unwrap();
+    let text = p.io.text();
+    let row = text
+        .lines()
+        .find(|line| line.contains("hsm:sig") && line.contains("public"))
+        .unwrap();
+    assert!(row.contains("ml-dsa") && row.contains("ML-DSA-65"), "{row}");
+}
+
+#[test]
+fn test_key_info_shows_the_parameter_set_only_for_post_quantum_keys() {
+    let p = make_pair(&[]);
+    plant_ml_dsa(&p);
+    run_line(&p.ctx, "key info hsm:sig:pub").unwrap();
+    let text = p.io.text();
+    let row = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("parameter set"))
+        .unwrap();
+    assert!(row.ends_with("ML-DSA-65"), "{row}");
+    let algorithm = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("algorithm"))
+        .unwrap();
+    assert!(algorithm.ends_with("ml-dsa"), "{algorithm}");
+    let classical = make_pair(&[]);
+    classical
+        .mem
+        .import_key(&generic_material(), "mac", None, None)
+        .unwrap();
+    run_line(&classical.ctx, "key info mem:mac").unwrap();
+    assert!(!classical.io.text().contains("parameter set"));
+}
+
+#[test]
+fn test_post_quantum_keys_refuse_crypto_verbs_and_delete_normally() {
+    let p = make_pair(&[]);
+    plant_ml_dsa(&p);
+    let key = p
+        .hsm
+        .find_key(&KeySelector::label("sig").with_class(Some(KeyClass::Private)))
+        .unwrap();
+    let err = p
+        .hsm
+        .sign(
+            &key,
+            &r2_provider::MechanismInvocation::new("ECDSA", r2_core::params::Params::new()),
+            b"x",
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::UnsupportedOperation);
+    assert_eq!(err.message, "ml-dsa keys are not supported for sign yet");
+    p.hsm.delete_key(&key).unwrap();
+    assert_eq!(p.hsm.list_keys().unwrap().len(), 1);
+}

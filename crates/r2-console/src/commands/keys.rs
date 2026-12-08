@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 use r2_core::codec::decode_data;
 use r2_core::error::ConsoleError;
 use r2_core::io::{Renderable, busy_with, table};
-use r2_core::keys::{Curve, KeyAlgorithm, KeyClass, KeyInfo, display_refs, parse_ref};
+use r2_core::keys::{Curve, KeyAlgorithm, KeyClass, KeyInfo, ParamSet, display_refs, parse_ref};
 use r2_core::params::{ParamKind, ParamSpec, ParamStruct, ParamValue, Verb};
 use r2_core::runtime::{
     check_interrupt, format_elapsed, take_operation_time, timed, timing_suffix,
@@ -93,10 +93,13 @@ fn size_or_curve(info: &KeyInfo) -> String {
     if let Some(bits) = info.size_bits {
         return bits.to_string();
     }
-    match &info.curve {
-        Some(curve) => curve.as_str().to_owned(),
-        None => "-".to_owned(),
+    if let Some(curve) = &info.curve {
+        return curve.as_str().to_owned();
     }
+    // a post-quantum key has neither: its parameter set stands in (pqc.md §6.8)
+    info.param_set
+        .as_ref()
+        .map_or_else(|| "-".to_owned(), ParamSet::name)
 }
 
 fn key_row(ref_text: String, info: &KeyInfo) -> Vec<String> {
@@ -525,11 +528,15 @@ fn run_info(ctx: &AppContext, args: &BoundArgs) -> r2_core::Result<()> {
                 .as_ref()
                 .map_or_else(|| "-".to_owned(), |curve| curve.as_str().to_owned()),
         ],
-        vec![
-            "exportable".into(),
-            if info.exportable { "yes" } else { "no" }.to_owned(),
-        ],
     ];
+    if let Some(param_set) = &info.param_set {
+        // post-quantum keys only: classical layouts stay as they were
+        rows.push(vec!["parameter set".into(), param_set.name()]);
+    }
+    rows.push(vec![
+        "exportable".into(),
+        if info.exportable { "yes" } else { "no" }.to_owned(),
+    ]);
     if let Some(handle) = info.handle {
         // session-transient '@<handle>' selector (§4.3)
         rows.push(vec!["handle".into(), handle.to_string()]);

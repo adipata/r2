@@ -785,6 +785,7 @@ impl Pkcs11Provider {
                 exportable: raw.is_some(),
                 attributes,
                 handle: Some(derived),
+                param_set: None,
             };
             tracing::info!(
                 target: "r2::pkcs11",

@@ -469,6 +469,10 @@ keys on the Luna readable.
 
 The stateful guard rails (§6.6) land in PR 5 and are reused by PR 6.
 
+**Status.** PR 1 is implemented (2026-12-08; behaviour in spec §5.21, deviation D38). It
+covers PKCS#11 only: the memory provider gets each algorithm with its own PR. PRs 2 to 7
+are not started.
+
 ---
 
 ## 10. Decisions and open questions

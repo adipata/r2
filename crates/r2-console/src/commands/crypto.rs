@@ -735,6 +735,7 @@ pub(crate) fn probe_keys(provider_name: &str) -> Vec<KeyInfo> {
                     exportable: true,
                     attributes: BTreeMap::new(),
                     handle: None,
+                    param_set: None,
                 });
             }
         }

@@ -190,6 +190,7 @@ impl MemoryProvider {
             exportable,
             attributes,
             handle: None,
+            param_set: None,
         };
         self.keys.borrow_mut().push(Stored {
             info: info.clone(),
@@ -790,6 +791,7 @@ impl Provider for MemoryProvider {
                 };
                 self.store(parsed, label, key_id, request.template.as_ref())
             }
+            pq if pq.is_post_quantum() => Err(r2_core::pqc::unsupported(pq, "generation")),
             KeyAlgorithm::None | KeyAlgorithm::Other => Err(ConsoleError::param(
                 format!("cannot generate {} keys", algorithm.as_str()),
                 "algorithm",

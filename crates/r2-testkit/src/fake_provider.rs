@@ -411,6 +411,11 @@ impl FakeProvider {
             exportable,
             attributes,
             handle: Some(state.handle_counter),
+            // a post-quantum public key (stored via `store_key_unchecked`) names its set
+            param_set: (material.key_class == KeyClass::Public)
+                .then(|| r2_core::pqc::parse_public_spki(&material.data))
+                .flatten()
+                .and_then(|key| key.param_set),
         };
         let secret = secret.unwrap_or_else(|| material.data.clone());
         state.keys.push(StoredKey {
@@ -533,6 +538,9 @@ impl FakeProvider {
                 "data objects cannot be used for {verb} (§4.3)"
             ))
             .with_hint("data objects hold opaque bytes, not key material — export or copy them"));
+        }
+        if key.algorithm.is_post_quantum() {
+            return Err(r2_core::pqc::unsupported(key.algorithm, verb));
         }
         if key.algorithm == KeyAlgorithm::Other {
             let key_type = key
@@ -704,6 +712,9 @@ impl FakeProvider {
             ],
         );
         self.require_login()?;
+        if material.algorithm.is_post_quantum() {
+            return Err(r2_core::pqc::unsupported(material.algorithm, "import"));
+        }
         if material.algorithm == KeyAlgorithm::Other
             || (material.algorithm == KeyAlgorithm::None && material.key_class != KeyClass::Data)
         {
@@ -746,6 +757,9 @@ impl FakeProvider {
             state.gen_counter
         };
         let resolved_id = self.next_key_id(normalize_id(request.key_id.as_deref()));
+        if algorithm.is_post_quantum() {
+            return Err(r2_core::pqc::unsupported(algorithm, "generation"));
+        }
         if matches!(algorithm, KeyAlgorithm::None | KeyAlgorithm::Other) {
             return Err(ConsoleError::param(
                 format!("cannot generate {} keys", algorithm.as_str()),

@@ -72,6 +72,7 @@ fn secret_key(provider: &str) -> KeyInfo {
         exportable: true,
         attributes: BTreeMap::new(),
         handle: None,
+        param_set: None,
     }
 }
 

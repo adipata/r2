@@ -96,6 +96,10 @@ pub fn public_key_bytes(spki_der: &[u8], encoding: Encoding) -> Result<Vec<u8>> 
             "exported public key is not valid DER SubjectPublicKeyInfo: {detail}"
         ))
     };
+    if crate::pqc::parse_public_spki(spki_der).is_some() {
+        // a post-quantum key never goes through OpenSSL (pqc.rs): the DER, PEM-wrapped
+        return Ok(crate::x509build::pem_encode(spki_der, "PUBLIC KEY"));
+    }
     let key = load_public_der(spki_der).map_err(|detail| invalid(&detail))?;
     key.public_key_to_pem()
         .map_err(|err| invalid(&ossl_detail(&err)))
@@ -116,6 +120,9 @@ pub fn certificate_bytes(cert_der: &[u8], encoding: Encoding) -> Result<Vec<u8>>
 /// key: {detail}".
 pub fn cert_spki(cert_der: &[u8]) -> Result<Vec<u8>> {
     let cert = x509info::load_certificate(cert_der).map_err(|d| invalid_exported_cert(&d))?;
+    if crate::pqc::parse_public_spki(cert.spki).is_some() {
+        return Ok(cert.spki.to_vec());
+    }
     let key = x509info::cert_public_key(cert.spki, "certificate")?;
     key.public_key_to_der().map_err(|err| {
         ConsoleError::key_parse(format!(

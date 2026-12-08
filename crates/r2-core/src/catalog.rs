@@ -14,8 +14,8 @@ const fn e(name: &'static str, code: u64, kind: AttrKind) -> CatalogEntry {
 }
 use crate::template::AttrKind::{Bool as B, Bytes as Y, Str as S, Ulong as U};
 
-/// The static CKA dictionary (c2 attributes.py, same order). Codes are PKCS#11 v3.0
-/// literals. No cryptoki dependency, so console/services/testkit may use it.
+/// The static CKA dictionary (c2 attributes.py, same order, then the post-quantum
+/// attributes of PKCS#11 3.2). Codes are PKCS#11 v3.0 / v3.2 literals. No cryptoki dependency, so console/services/testkit may use it.
 pub const CKA_CATALOG: &[CatalogEntry] = &[
     e("CKA_CLASS", 0x0000, U),
     e("CKA_TOKEN", 0x0001, B),
@@ -75,6 +75,17 @@ pub const CKA_CATALOG: &[CatalogEntry] = &[
     e("CKA_EC_POINT", 0x0181, Y),
     e("CKA_ALWAYS_AUTHENTICATE", 0x0202, B),
     e("CKA_WRAP_WITH_TRUSTED", 0x0210, B),
+    // PKCS#11 3.2 post-quantum attributes (pqc.md §2.3). The two *_TYPES attributes are
+    // CK_ULONG arrays, shown as bytes.
+    e("CKA_HSS_LEVELS", 0x0617, U),
+    e("CKA_HSS_LMS_TYPE", 0x0618, U),
+    e("CKA_HSS_LMOTS_TYPE", 0x0619, U),
+    e("CKA_HSS_LMS_TYPES", 0x061A, Y),
+    e("CKA_HSS_LMOTS_TYPES", 0x061B, Y),
+    e("CKA_HSS_KEYS_REMAINING", 0x061C, U),
+    e("CKA_PARAMETER_SET", 0x061D, U),
+    e("CKA_ENCAPSULATE", 0x0633, B),
+    e("CKA_DECAPSULATE", 0x0634, B),
 ];
 
 /// Lookup by name: `CKA_CATALOG.iter().find(|e| e.name == name)` (R0 mandated body).

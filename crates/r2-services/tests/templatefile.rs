@@ -252,7 +252,9 @@ fn test_load_without_sections_raises_paramerror() {
             err.hint.as_deref(),
             Some(
                 "valid sections: aes, rsa_private, rsa_public, ec_private, ec_public, \
-                 certificate, generic_secret, data"
+                 certificate, generic_secret, data, ml_kem_private, ml_kem_public, \
+                 ml_dsa_private, ml_dsa_public, slh_dsa_private, slh_dsa_public, hss_private, \
+                 hss_public, xmss_private, xmss_public, xmssmt_private, xmssmt_public"
             )
         );
     }

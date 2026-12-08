@@ -11,7 +11,10 @@ use openssl::nid::Nid;
 use openssl::pkey::{Id, PKey, Private, Public};
 use openssl::rsa::Rsa;
 use r2_core::error::{ConsoleError, Result};
-use r2_core::keys::{Curve, KeyAlgorithm, KeyClass, KeyInfo, KeyMaterial, KeyRef, display_refs};
+use r2_core::keys::{
+    Curve, HssParams, KeyAlgorithm, KeyClass, KeyInfo, KeyMaterial, KeyRef, ParamSet, display_refs,
+};
+use r2_core::pqc;
 use r2_core::template::{AttrKind, AttrValue, KeyTemplate};
 use r2_core::text::py_repr;
 use r2_core::x509info::{self, Classifier};
@@ -67,6 +70,14 @@ pub(crate) mod cka {
         EC_PARAMS = CKA_EC_PARAMS,
         EC_POINT = CKA_EC_POINT,
         CERTIFICATE_CATEGORY = CKA_CERTIFICATE_CATEGORY,
+        PUBLIC_KEY_INFO = CKA_PUBLIC_KEY_INFO,
+        PARAMETER_SET = CKA_PARAMETER_SET,
+        HSS_LEVELS = CKA_HSS_LEVELS,
+        HSS_LMS_TYPE = CKA_HSS_LMS_TYPE,
+        HSS_LMOTS_TYPE = CKA_HSS_LMOTS_TYPE,
+        HSS_LMS_TYPES = CKA_HSS_LMS_TYPES,
+        HSS_LMOTS_TYPES = CKA_HSS_LMOTS_TYPES,
+        HSS_KEYS_REMAINING = CKA_HSS_KEYS_REMAINING,
     );
 }
 
@@ -94,6 +105,12 @@ pub(crate) fn ckk(algorithm: KeyAlgorithm) -> Option<u64> {
         KeyAlgorithm::Ec => sys::CKK_EC,
         KeyAlgorithm::EcEdwards => sys::CKK_EC_EDWARDS,
         KeyAlgorithm::EcMontgomery => sys::CKK_EC_MONTGOMERY,
+        KeyAlgorithm::MlKem => sys::CKK_ML_KEM,
+        KeyAlgorithm::MlDsa => sys::CKK_ML_DSA,
+        KeyAlgorithm::SlhDsa => sys::CKK_SLH_DSA,
+        KeyAlgorithm::Hss => sys::CKK_HSS,
+        KeyAlgorithm::Xmss => sys::CKK_XMSS,
+        KeyAlgorithm::XmssMt => sys::CKK_XMSSMT,
         KeyAlgorithm::None | KeyAlgorithm::Other => return None,
     };
     Some(w(code))
@@ -109,6 +126,12 @@ pub(crate) fn algorithm_for_ckk(code: u64) -> KeyAlgorithm {
         KeyAlgorithm::Ec,
         KeyAlgorithm::EcEdwards,
         KeyAlgorithm::EcMontgomery,
+        KeyAlgorithm::MlKem,
+        KeyAlgorithm::MlDsa,
+        KeyAlgorithm::SlhDsa,
+        KeyAlgorithm::Hss,
+        KeyAlgorithm::Xmss,
+        KeyAlgorithm::XmssMt,
     ] {
         if ckk(algorithm) == Some(code) {
             return algorithm;
@@ -431,6 +454,83 @@ pub(crate) fn info_attrs(class: KeyClass) -> &'static [u64] {
     }
 }
 
+/// The second batched read `build_key_info` needs for a post-quantum key (pqc.md §6.8):
+/// CKA_PARAMETER_SET, or the CKA_HSS_* attributes. Empty for every other object, so tokens
+/// without such keys never see these attribute types (an unknown type would push the
+/// batched read into its one-by-one fallback).
+pub(crate) fn pq_info_attrs(key_class: KeyClass, attrs: &AttrValues) -> &'static [u64] {
+    if !key_class.has_key_type() {
+        return &[];
+    }
+    let algorithm = attrs.get(cka::KEY_TYPE).map_or(KeyAlgorithm::Other, |raw| {
+        algorithm_for_ckk(decode_ulong(&raw))
+    });
+    match algorithm {
+        KeyAlgorithm::Hss => &[
+            cka::HSS_LEVELS,
+            cka::HSS_LMS_TYPE,
+            cka::HSS_LMOTS_TYPE,
+            cka::HSS_LMS_TYPES,
+            cka::HSS_LMOTS_TYPES,
+            cka::HSS_KEYS_REMAINING,
+        ],
+        other if other.is_post_quantum() => &[cka::PARAMETER_SET],
+        _ => &[],
+    }
+}
+
+/// A CK_ULONG array attribute (CKA_HSS_LMS_TYPES / CKA_HSS_LMOTS_TYPES).
+fn ulong_array(raw: &[u8]) -> Vec<u32> {
+    raw.chunks_exact(attributes::ULONG_SIZE)
+        .map(|chunk| u32::try_from(decode_ulong(chunk)).unwrap_or(u32::MAX))
+        .collect()
+}
+
+/// The parameter set of a post-quantum key from its `pq_info_attrs` values, plus the extra
+/// `KeyInfo.attributes` rows: Ulong CKA_HSS_KEYS_REMAINING when the token returns it, and
+/// Ulong CKA_PARAMETER_SET for a value r2 has no name for.
+fn pq_facts(
+    algorithm: KeyAlgorithm,
+    extra: &AttrValues,
+    attributes: &mut BTreeMap<String, AttrValue>,
+) -> Option<ParamSet> {
+    let ulong = |kind: u64| {
+        extra
+            .get(kind)
+            .filter(|raw| !raw.is_empty())
+            .map(|raw| decode_ulong(&raw))
+    };
+    if algorithm != KeyAlgorithm::Hss {
+        let value = ulong(cka::PARAMETER_SET)?;
+        let set = ParamSet::from_ckp(algorithm, value);
+        if set.is_none() {
+            attributes.insert("CKA_PARAMETER_SET".to_string(), AttrValue::Ulong(value));
+        }
+        return set;
+    }
+    if let Some(remaining) = ulong(cka::HSS_KEYS_REMAINING) {
+        attributes.insert(
+            "CKA_HSS_KEYS_REMAINING".to_string(),
+            AttrValue::Ulong(remaining),
+        );
+    }
+    let levels = u32::try_from(ulong(cka::HSS_LEVELS)?).ok()?;
+    // a private key lists one type per level, a public key names its top level only
+    let types = |array: u64, single: u64| {
+        extra
+            .get(array)
+            .map(|raw| ulong_array(&raw))
+            .filter(|types| !types.is_empty())
+            .or_else(|| ulong(single).map(|one| vec![u32::try_from(one).unwrap_or(u32::MAX)]))
+            .unwrap_or_default()
+    };
+    Some(ParamSet::Hss(HssParams {
+        levels,
+        lms_types: types(cka::HSS_LMS_TYPES, cka::HSS_LMS_TYPE),
+        lmots_types: types(cka::HSS_LMOTS_TYPES, cka::HSS_LMOTS_TYPE),
+    }))
+}
+
 /// The values of one batched read, by attribute type.
 pub(crate) struct AttrValues {
     pub(crate) kinds: &'static [u64],
@@ -446,13 +546,15 @@ impl AttrValues {
     }
 }
 
-/// Build a KeyInfo snapshot from the `info_attrs(key_class)` values; None for objects r2
-/// cannot model (c2 `_key_info`). Pure: the cache loader thread uses it too (§5.19).
+/// Build a KeyInfo snapshot from the `info_attrs(key_class)` values and, for a post-quantum
+/// key, the `pq_info_attrs` values (`extra`); None for objects r2 cannot model (c2
+/// `_key_info`). Pure: the cache loader thread uses it too (§5.19).
 pub(crate) fn build_key_info(
     name: &str,
     handle: u64,
     key_class: KeyClass,
     attrs: &AttrValues,
+    extra: Option<&AttrValues>,
 ) -> Result<Option<KeyInfo>> {
     let label = label_text(attrs.get(cka::LABEL));
     let key_id = attrs
@@ -473,6 +575,7 @@ pub(crate) fn build_key_info(
                 exportable: true,
                 attributes: BTreeMap::new(),
                 handle: Some(handle),
+                param_set: None,
             };
             if let Some(der) = der {
                 let facts = x509info::cert_facts(&der, Classifier::Pkcs11)
@@ -482,6 +585,7 @@ pub(crate) fn build_key_info(
                         info.algorithm = facts.algorithm;
                         info.size_bits = facts.size_bits;
                         info.curve = facts.curve;
+                        info.param_set = facts.param_set;
                         info.attributes = attributes;
                     }
                     Err(err) if x509info::pkcs11_skips_certificate(&err) => return Ok(None),
@@ -514,6 +618,7 @@ pub(crate) fn build_key_info(
                 exportable: true,
                 attributes,
                 handle: Some(handle),
+                param_set: None,
             }))
         }
         _ => {
@@ -522,6 +627,7 @@ pub(crate) fn build_key_info(
             let algorithm = ckk_code.map_or(KeyAlgorithm::Other, algorithm_for_ckk);
             let mut size_bits = None;
             let mut curve = None;
+            let mut param_set = None;
             let mut attributes = BTreeMap::new();
             let mut exportable = true;
             if matches!(key_class, KeyClass::Secret | KeyClass::Private) {
@@ -556,6 +662,15 @@ pub(crate) fn build_key_info(
                         ckk_code.map_or_else(|| "unknown".to_string(), crate::catalog::ckk_symbol);
                     attributes.insert("CKA_KEY_TYPE".to_string(), AttrValue::Symbol(symbol));
                 }
+                pq if pq.is_post_quantum() => {
+                    if let Some(extra) = extra {
+                        param_set = pq_facts(pq, extra, &mut attributes);
+                    }
+                    if pq.is_stateful() && key_class == KeyClass::Private {
+                        // never exported, whatever the token's flags say (pqc.md §6.6)
+                        exportable = false;
+                    }
+                }
                 _ => {}
             }
             Ok(Some(KeyInfo {
@@ -567,6 +682,7 @@ pub(crate) fn build_key_info(
                 exportable,
                 attributes,
                 handle: Some(handle),
+                param_set,
             }))
         }
     }
@@ -765,11 +881,22 @@ impl Pkcs11Provider {
     pub(crate) fn key_info(&self, handle: u64, key_class: KeyClass) -> OResult<Option<KeyInfo>> {
         let kinds = info_attrs(key_class);
         let values = self.backend().get_attrs(handle, kinds)?;
+        let attrs = AttrValues { kinds, values };
+        let extra_kinds = pq_info_attrs(key_class, &attrs);
+        let extra = if extra_kinds.is_empty() {
+            None
+        } else {
+            Some(AttrValues {
+                kinds: extra_kinds,
+                values: self.backend().get_attrs(handle, extra_kinds)?,
+            })
+        };
         Ok(build_key_info(
             self.provider_name(),
             handle,
             key_class,
-            &AttrValues { kinds, values },
+            &attrs,
+            extra.as_ref(),
         )?)
     }
 
@@ -1028,7 +1155,28 @@ impl Pkcs11Provider {
                     }
                     Err(err) => return Err(fail(err)),
                 };
-                match build_key_info(&name, handle, key_class, &AttrValues { kinds, values })? {
+                let attrs = AttrValues { kinds, values };
+                let extra_kinds = pq_info_attrs(key_class, &attrs);
+                let extra = if extra_kinds.is_empty() {
+                    None
+                } else {
+                    // a post-quantum key: its parameter set is a second read (pqc.md §6.8)
+                    match session.get_attrs(handle, extra_kinds) {
+                        Ok(values) => Some(AttrValues {
+                            kinds: extra_kinds,
+                            values,
+                        }),
+                        Err(err)
+                            if crate::ckr::code_of(&err)
+                                == Some(crate::ckr::rv::CKR_OBJECT_HANDLE_INVALID) =>
+                        {
+                            sink.skip(); // deleted since the search
+                            continue;
+                        }
+                        Err(err) => return Err(fail(err)),
+                    }
+                };
+                match build_key_info(&name, handle, key_class, &attrs, extra.as_ref())? {
                     Some(info) => sink.push(info),
                     None => sink.skip(),
                 }
@@ -1132,6 +1280,9 @@ impl Pkcs11Provider {
                 "material",
             ));
         }
+        if material.algorithm.is_post_quantum() {
+            return Err(pqc::unsupported(material.algorithm, "import"));
+        }
         let material_rows = material_attrs(material)?;
         let (label, resolved_id) =
             self.resolve_identity(label, key_id, &[template], Some(material.key_class))?;
@@ -1178,6 +1329,9 @@ impl Pkcs11Provider {
             None,
         )?;
         let algorithm = request.algorithm;
+        if algorithm.is_post_quantum() {
+            return Err(pqc::unsupported(algorithm, "generation"));
+        }
         if matches!(algorithm, KeyAlgorithm::None | KeyAlgorithm::Other) {
             return Err(ConsoleError::param(
                 format!("cannot generate {} keys", algorithm.as_str()),
@@ -1356,6 +1510,13 @@ impl Pkcs11Provider {
 
     pub(crate) fn export_key_impl(&self, key: &KeyInfo) -> Result<KeyMaterial> {
         reject_other_type(key, "export")?;
+        if key.algorithm.is_post_quantum() && key.key_class == KeyClass::Private {
+            return Err(if key.algorithm.is_stateful() {
+                pqc::stateful_refusal(key.algorithm, "exported")
+            } else {
+                pqc::unsupported(key.algorithm, "private key export")
+            });
+        }
         if matches!(key.key_class, KeyClass::Secret | KeyClass::Private) && !key.exportable {
             return Err(ConsoleError::key_not_exportable(format!(
                 "key '{}' is not exportable",
@@ -1437,7 +1598,34 @@ impl Pkcs11Provider {
         })
     }
 
+    /// DER SubjectPublicKeyInfo of a post-quantum public key: `pqc::public_spki` over
+    /// CKA_VALUE (the raw key) and the parameter set; when the token withholds CKA_VALUE,
+    /// its own CKA_PUBLIC_KEY_INFO if that parses as a post-quantum key.
+    fn export_pq_public(&self, handle: u64, key: &KeyInfo) -> OResult<Zeroizing<Vec<u8>>> {
+        if let Some(raw) = self.attr(handle, cka::VALUE)?.filter(|v| !v.is_empty()) {
+            let param_set = key
+                .param_set
+                .clone()
+                .or_else(|| pqc::raw_public_param_set(key.algorithm, &raw));
+            let spki = pqc::public_spki(key.algorithm, param_set.as_ref(), &raw)?;
+            return Ok(Zeroizing::new(spki));
+        }
+        let info = self
+            .attr(handle, cka::PUBLIC_KEY_INFO)?
+            .filter(|v| pqc::parse_public_spki(v).is_some_and(|k| k.algorithm == key.algorithm));
+        info.ok_or_else(|| {
+            ConsoleError::key_not_exportable(format!(
+                "public {} attributes unreadable on token",
+                key.algorithm.as_str()
+            ))
+            .into()
+        })
+    }
+
     fn export_public(&self, handle: u64, key: &KeyInfo) -> OResult<Zeroizing<Vec<u8>>> {
+        if key.algorithm.is_post_quantum() {
+            return self.export_pq_public(handle, key);
+        }
         let rebuild = |err: openssl::error::ErrorStack| {
             OpError::Console(ConsoleError::crypto(format!(
                 "cannot rebuild the public key read from the token: {}",
@@ -1660,6 +1848,10 @@ pub(crate) fn reject_non_key(key: &KeyInfo, verb: &str) -> Result<()> {
             "data objects cannot be used for {verb} (§4.3)"
         ))
         .with_hint("data objects hold opaque bytes, not key material — export or copy them"));
+    }
+    if key.algorithm.is_post_quantum() {
+        // recognised, not operated on yet (pqc.md PR 1)
+        return Err(pqc::unsupported(key.algorithm, verb));
     }
     reject_other_type(key, verb)
 }
