@@ -8180,7 +8180,11 @@ custom_mechanisms: []      # entry schema: spec §4.8 / example §5.14
   (`.zip` on Windows; the binary plus `LICENSE`), the optional
   `r2-<version>-universal-apple-darwin.tar.gz`, and `SHA256SUMS` over them. The five
   per-target archives and the `rockylinux:8` smoke are required; a failed universal job
-  only drops its asset (the publish job still runs). The smoke uses R8's `providers`,
+  only drops its asset (the publish job still runs). Added 2026-12-16: a sixth required
+  archive, `r2-<version>-x86_64-unknown-linux-gnu.2.17.tar.gz`, is the x86_64 Linux build
+  linked against glibc 2.17 (`R2_GLIBC_BASELINE=2.17`, i.e. `cargo zigbuild --target
+  x86_64-unknown-linux-gnu.2.17`) for RHEL/CentOS 7-class hosts, checked for no `GLIBC_*`
+  symbol version above 2.17 and smoke-tested inside `centos:7`. The smoke uses R8's `providers`,
   `load` and `keys` commands, so the release workflow is green only once R8 is merged. A pushed tag `v<version>` must equal `[workspace.package]
   version` and publishes a GitHub release; a manual dispatch is a dry run (workflow
   artifacts only).

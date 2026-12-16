@@ -29,7 +29,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
-  # cargo-zigbuild and zig for the Linux glibc-2.28 baseline builds.
+  # cargo-zigbuild and zig for the Linux glibc baseline builds (2.28, and 2.17 for the
+  # extra `x86_64-unknown-linux-gnu.2.17` archive).
   CARGO_ZIGBUILD_VERSION: "0.23.4"
   ZIGLANG_VERSION: "0.15.1"
 
@@ -58,6 +59,12 @@ jobs:
             os: ubuntu-24.04
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+          # the same x86_64 build linked against glibc 2.17 (RHEL/CentOS 7-class hosts),
+          # shipped as the extra archive r2-<version>-x86_64-unknown-linux-gnu.2.17.tar.gz.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            glibc: "2.17"
+            asset: x86_64-unknown-linux-gnu.2.17
           # both macOS architectures (§11 D5); the universal binary is the job below.
           - target: x86_64-apple-darwin
             os: macos-15-intel
@@ -76,6 +83,10 @@ jobs:
         shell: bash
     env:
       TARGET: ${{ matrix.target }}
+      # The archive and artifact name: the target, or `<target>.<glibc>` for an extra
+      # glibc baseline. An empty R2_GLIBC_BASELINE is the scripts' default (2.28).
+      ASSET: ${{ matrix.asset || matrix.target }}
+      R2_GLIBC_BASELINE: ${{ matrix.glibc }}
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v4
@@ -96,52 +107,59 @@ jobs:
           printf '%s\n' 'C:\Program Files\NASM' >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.asset || matrix.target }}
       - name: Build (release profile, vendored OpenSSL)
         run: |
           bin="$(scripts/release/build.sh "$TARGET" | tail -n 1)"
           echo "BIN=$bin" >> "$GITHUB_ENV"
-      - name: Check the binary (OpenSSL static >= 3.2 with asm; Linux glibc <= 2.28)
+      - name: Check the binary (OpenSSL static >= 3.2 with asm; Linux glibc <= the baseline)
         run: scripts/release/check-binary.sh "$BIN" "$TARGET"
       - name: Smoke test (--version, piped help/providers/exit, PKCS#12 fixtures)
         run: scripts/release/smoke.sh "$BIN" "$VERSION"
       - name: Package
-        run: scripts/release/package.sh "$BIN" "$TARGET" "$VERSION" dist
+        run: scripts/release/package.sh "$BIN" "$ASSET" "$VERSION" dist
       - uses: actions/upload-artifact@v4
         with:
-          name: r2-${{ matrix.target }}
+          name: r2-${{ matrix.asset || matrix.target }}
           path: dist/*
           if-no-files-found: error
 
-  # The Linux binaries on a RHEL/Rocky 8-class host (glibc 2.28), from the shipped archive.
-  rocky8:
+  # The Linux binaries on a host of their glibc baseline, from the shipped archive:
+  # RHEL/Rocky 8-class (glibc 2.28), and CentOS 7 (glibc 2.17) for the `.2.17` archive.
+  linux-baseline:
     needs: [prepare, build]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - asset: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
-          - target: aarch64-unknown-linux-gnu
+            image: rockylinux:8
+          - asset: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+            image: rockylinux:8
+          - asset: x86_64-unknown-linux-gnu.2.17
+            os: ubuntu-24.04
+            image: centos:7
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
-      TARGET: ${{ matrix.target }}
+      ASSET: ${{ matrix.asset }}
+      IMAGE: ${{ matrix.image }}
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: r2-${{ matrix.target }}
+          name: r2-${{ matrix.asset }}
           path: dist
       - name: Unpack
-        run: tar -xzf "dist/r2-$VERSION-$TARGET.tar.gz" -C dist
-      - name: Smoke test inside rockylinux:8
+        run: tar -xzf "dist/r2-$VERSION-$ASSET.tar.gz" -C dist
+      - name: Smoke test inside ${{ matrix.image }}
         run: |
-          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work rockylinux:8 \
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work "$IMAGE" \
             bash -c 'ldd --version | head -n 1 && scripts/release/smoke.sh "$1" "$2"' smoke \
-            "dist/r2-$VERSION-$TARGET/r2" "$VERSION"
+            "dist/r2-$VERSION-$ASSET/r2" "$VERSION"
 
   # Optional universal macOS binary (spec §9): lipo of the two smoke-tested builds.
   universal-macos:
@@ -178,12 +196,12 @@ jobs:
           if-no-files-found: error
 
   # The universal binary is optional (spec §9): its failure drops only that asset, so
-  # publish runs whenever the required per-target builds and the rocky8 smoke succeeded.
+  # publish runs whenever the required per-target builds and the baseline smokes succeeded.
   publish:
-    needs: [prepare, build, rocky8, universal-macos]
+    needs: [prepare, build, linux-baseline, universal-macos]
     if: >-
       ${{ !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success'
-      && needs.rocky8.result == 'success' }}
+      && needs.linux-baseline.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -199,8 +217,8 @@ jobs:
           merge-multiple: true
       - name: Required per-target archives are present
         run: |
-          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
-            x86_64-apple-darwin aarch64-apple-darwin; do
+          for target in x86_64-unknown-linux-gnu x86_64-unknown-linux-gnu.2.17 \
+            aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin; do
             test -f "dist/r2-$VERSION-$target.tar.gz" || { echo "missing r2-$VERSION-$target.tar.gz" >&2; exit 1; }
           done
           test -f "dist/r2-$VERSION-x86_64-pc-windows-msvc.zip" || { echo "missing the Windows archive" >&2; exit 1; }
