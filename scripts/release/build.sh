@@ -12,6 +12,9 @@
 # (default 2.28, RHEL/Rocky 8) with `cargo zigbuild --target <triple>.<glibc>`, which needs
 # `cargo-zigbuild` and zig (`zig` on PATH or the `ziglang` Python package).
 #
+# The release also ships x86_64 built with R2_GLIBC_BASELINE=2.17 (RHEL/CentOS 7), as the
+# `x86_64-unknown-linux-gnu.2.17` archive.
+#
 # Environment: CARGO_TARGET_DIR is honoured; R2_GLIBC_BASELINE overrides the baseline;
 # Windows needs a native Perl for openssl-src (set OPENSSL_SRC_PERL, e.g. Strawberry Perl)
 # and NASM on PATH: without NASM openssl-src silently configures `no-asm` (portable C,

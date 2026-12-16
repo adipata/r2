@@ -15,6 +15,11 @@ Linux (x86_64/aarch64, glibc ≥ 2.28), macOS (x86_64/arm64/universal) or Window
 check it against `SHA256SUMS`, and put `r2` on your `PATH`. OpenSSL is linked in; nothing
 else is needed. Or build from source (below).
 
+On an older Linux (RHEL/CentOS 7-class, glibc 2.17 to 2.27), where the regular archive
+fails with ``version `GLIBC_2.18' not found``, take
+`r2-<version>-x86_64-unknown-linux-gnu.2.17.tar.gz`: the same x86_64 build, linked against
+glibc 2.17.
+
 ```console
 $ r2 --version
 r2 0.2.0
@@ -180,7 +185,9 @@ $ target/release/r2 --version
 That needs Perl and make (Windows: Strawberry Perl and NASM). The release pipeline
 (`.github/workflows/release.yml`) does the same per target through
 [`scripts/release/`](scripts/release): `build.sh <target-triple>` (Linux via
-`cargo zigbuild` against glibc 2.28, so the binary runs on RHEL/Rocky 8-class HSM hosts),
+`cargo zigbuild` against glibc 2.28, so the binary runs on RHEL/Rocky 8-class HSM hosts;
+`R2_GLIBC_BASELINE=2.17` gives the extra `x86_64-unknown-linux-gnu.2.17` archive for
+RHEL/CentOS 7-class hosts),
 `check-binary.sh` (static OpenSSL ≥ 3.2 with the default and legacy providers, glibc
 baseline), `smoke.sh` (`--version`, a piped `help`/`providers`/`exit` session and the
 legacy PKCS#12 fixtures), `package.sh` and `sha256sums.sh`. A pushed tag `v<version>`
