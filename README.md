@@ -177,7 +177,8 @@ $ cargo build -p r2-cli --release --locked --features vendored-openssl
 $ target/release/r2 --version
 ```
 
-That needs Perl and make (Windows: Strawberry Perl and NASM). The release pipeline
+That needs Perl and make (Windows: Strawberry Perl and NASM, see
+[Building on Windows](#building-on-windows)). The release pipeline
 (`.github/workflows/release.yml`) does the same per target through
 [`scripts/release/`](scripts/release): `build.sh <target-triple>` (Linux via
 `cargo zigbuild` against glibc 2.28, so the binary runs on RHEL/Rocky 8-class HSM hosts),
@@ -194,6 +195,41 @@ What's in (and not in) the binary:
 - Code signing and notarization are out of scope.
 
 Packaging decisions are documented in spec §9.
+
+### Building on Windows
+
+Windows has no system OpenSSL, so a plain `cargo build` fails in `openssl-sys` with
+"Could not find directory of OpenSSL installation". Pick one of:
+
+- **vcpkg** (what CI does; best for day-to-day builds, OpenSSL is built once and linked
+  statically, so `r2.exe` needs no OpenSSL DLLs):
+
+  ```bat
+  git clone https://github.com/microsoft/vcpkg C:\vcpkg
+  C:\vcpkg\bootstrap-vcpkg.bat
+  C:\vcpkg\vcpkg install openssl:x64-windows-static-md
+  setx VCPKG_ROOT C:\vcpkg
+  ```
+
+  Then, in a new terminal, `cargo build -p r2-cli`.
+
+- **Vendored OpenSSL** (what release builds do; legacy provider included). Needs
+  Strawberry Perl and NASM:
+
+  ```bat
+  winget install StrawberryPerl.StrawberryPerl
+  winget install NASM.NASM
+  set OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe
+  set PATH=%PATH%;C:\Program Files\NASM
+  cargo build -p r2-cli --features vendored-openssl
+  ```
+
+  `OPENSSL_SRC_PERL` matters: the Perl that ships with Git for Windows cannot run
+  OpenSSL's `Configure`.
+
+`cargo build`, `cargo nextest run --workspace` and `cargo clippy` work from `cmd` or
+PowerShell. The `scripts/` helpers are bash, and the `--features softhsm` tests need
+SoftHSM2, so run those under WSL.
 
 ## License
 
