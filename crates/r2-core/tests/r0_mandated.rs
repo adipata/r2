@@ -114,11 +114,15 @@ fn catalog_lookups_find_entries_by_name_and_code() {
         assert_eq!(cka(entry.name), Some(entry));
         assert_eq!(cka_by_code(entry.code), Some(entry));
     }
-    assert_eq!(CKA_CATALOG.len(), 58);
+    // 58 PKCS#11 2.40 entries, then the nine PKCS#11 3.2 post-quantum ones (pqc.md §4)
+    assert_eq!(CKA_CATALOG.len(), 67);
     assert_eq!(CKA_CATALOG[0].name, "CKA_CLASS");
+    assert_eq!(CKA_CATALOG[57].name, "CKA_WRAP_WITH_TRUSTED");
+    assert_eq!(CKA_CATALOG[CKA_CATALOG.len() - 1].name, "CKA_DECAPSULATE");
+    let parameter_set = cka("CKA_PARAMETER_SET").unwrap();
     assert_eq!(
-        CKA_CATALOG[CKA_CATALOG.len() - 1].name,
-        "CKA_WRAP_WITH_TRUSTED"
+        (parameter_set.code, parameter_set.kind),
+        (0x061D, AttrKind::Ulong)
     );
 }
 

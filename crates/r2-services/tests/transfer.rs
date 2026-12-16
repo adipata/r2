@@ -1044,6 +1044,7 @@ fn copy_of_a_data_object_carries_its_extras_into_the_editor_seed() {
         exportable: true,
         attributes,
         handle: None,
+        param_set: None,
     };
     let editor = RecordingEditor::new();
     let result = Run::new()

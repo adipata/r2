@@ -9,7 +9,8 @@ use openssl::pkey::PKey;
 
 use crate::error::{ConsoleError, Result};
 use crate::keyparse::{classify_key, load_public_der, ossl_detail};
-use crate::keys::{Curve, KeyAlgorithm};
+use crate::keys::{Curve, KeyAlgorithm, ParamSet};
+use crate::pqc;
 use crate::template::AttrValue;
 
 /// Facts of a certificate used by every provider and the `key info` command.
@@ -27,6 +28,8 @@ pub struct CertFacts {
     pub serial_der: Vec<u8>,
     /// First CN of the subject, UTF-8 (`label_hint`).
     pub subject_cn: Option<String>,
+    /// Parameter set of an embedded post-quantum key (`Classifier::Pkcs11` only).
+    pub param_set: Option<ParamSet>,
 }
 
 /// Which of c2's two key classifiers a caller mirrors.
@@ -40,7 +43,9 @@ pub enum Classifier {
     /// are named, any other EC curve → curve None (shown "-"); unsupported → KeyParse
     /// "unsupported public key type {pyca public class name}" (e.g. "DSAPublicKey"), no hint.
     /// (On that read path a certificate c2 skipped — not listed — is told apart from one
-    /// whose error propagates by `pkcs11_skips_certificate`.)
+    /// whose error propagates by `pkcs11_skips_certificate`.) A post-quantum public key
+    /// (`pqc::parse_public_spki`) is classified by its OID, without OpenSSL, so a token
+    /// holding such a certificate lists whatever OpenSSL is linked.
     Pkcs11,
 }
 
@@ -48,6 +53,19 @@ pub enum Classifier {
 /// "certificate contains an invalid public key: {detail}".
 pub fn cert_facts(cert_der: &[u8], classifier: Classifier) -> Result<CertFacts> {
     let cert = load_certificate(cert_der).map_err(invalid_cert)?;
+    if let Some(key) = pqc::parse_public_spki(cert.spki) {
+        return Ok(CertFacts {
+            algorithm: key.algorithm,
+            curve: None,
+            size_bits: None,
+            spki_der: cert.spki.to_vec(),
+            subject_der: cert.subject.to_vec(),
+            issuer_der: cert.issuer.to_vec(),
+            serial_der: cert.serial.to_vec(),
+            subject_cn: first_common_name(cert.subject),
+            param_set: key.param_set,
+        });
+    }
     let pkey = cert_public_key(cert.spki, "certificate")?;
     let (algorithm, curve, size_bits) = classify_key(&pkey, classifier, false)?;
     let spki_der = pkey
@@ -62,6 +80,7 @@ pub fn cert_facts(cert_der: &[u8], classifier: Classifier) -> Result<CertFacts> 
         issuer_der: cert.issuer.to_vec(),
         serial_der: cert.serial.to_vec(),
         subject_cn: first_common_name(cert.subject),
+        param_set: None,
     })
 }
 /// (algorithm, curve, size_bits) of a DER SPKI (classification rules of §4.4.3, per

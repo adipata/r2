@@ -154,7 +154,8 @@ pub fn register_builtins(reg: &mut OperationRegistry) -> Result<()> {
     crate::builtin_aes::register_builtin(reg)?;
     crate::builtin_rsa::register_builtin(reg)?;
     crate::builtin_ec::register_builtin(reg)?;
-    crate::builtin_generic::register_builtin(reg)
+    crate::builtin_generic::register_builtin(reg)?;
+    crate::builtin_pq::register_builtin(reg)
 }
 
 /// The bootstrap sequence: register_builtins then load_custom(custom). Used by r2-cli and

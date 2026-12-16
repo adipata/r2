@@ -1,7 +1,7 @@
 # r2 CI (spec §8 "CI"; owner R0, coverage + terminal checks added by R13). Jobs: lint, test
 # (ubuntu/macos/windows + doc tests), softhsm (SoftHSM 2.6.1 distro + 2.7.0 built from its
-# tag), msrv, coverage (cargo llvm-cov, 80% line floor over the workspace incl. the
-# softhsm feature) and terminal (r2 on a pty). The differential harness against c2 is not
+# tag), softhsm-pqc (ML-DSA on a pinned SoftHSM main + OpenSSL 3.5), msrv, coverage (cargo
+# llvm-cov, 80% line floor over the workspace incl. the softhsm feature) and terminal (r2 on a pty). The differential harness against c2 is not
 # run here: r2 is independent of c2 (CLAUDE.md), so it runs locally on demand
 # (parity/harness/README.md). release.yml is R12's.
 name: CI
@@ -125,6 +125,45 @@ jobs:
         run: cargo nextest run -p r2-testkit --features softhsm --locked --profile ci -E 'binary(softhsm_fixture)'
       - name: SoftHSM test suite
         run: cargo nextest run --workspace --features softhsm --locked --profile ci
+
+  softhsm-pqc:
+    # Post-quantum signatures against a real token (spec §8, §5.22; pqc.md Q17). No SoftHSM
+    # release has ML-DSA, so scripts/build-softhsm-pqc.sh builds a pinned commit of
+    # SoftHSM's main branch against a pinned OpenSSL 3.5 (both cached). Only the
+    # post-quantum test binaries run here: the classical suite is tied to the released
+    # SoftHSM versions of the `softhsm` job.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && cargo --version
+      - name: Install OpenSC + build dependencies
+        run: sudo apt-get update && sudo apt-get install -y opensc cmake g++ libssl-dev
+      - name: Cache the SoftHSM (main, ML-DSA) + OpenSSL 3.5 build
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/softhsm-pqc
+          key: softhsm-pqc-${{ runner.os }}-${{ hashFiles('scripts/build-softhsm-pqc.sh') }}
+      - name: Build SoftHSM main with ML-DSA (pinned commit, pinned OpenSSL 3.5)
+        run: |
+          module="$(scripts/build-softhsm-pqc.sh "$HOME/.local/softhsm-pqc")"
+          echo "SOFTHSM2_LIB=$module" >> "$GITHUB_ENV"
+          echo "$HOME/.local/softhsm-pqc/bin" >> "$GITHUB_PATH"
+      - name: Initialize the fixture token (scripts/softhsm-init.sh)
+        run: scripts/softhsm-init.sh "$RUNNER_TEMP/softhsm" --github-env
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: softhsm-pqc
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Fixture self-test (token initialized + listed by softhsm2-util)
+        run: cargo nextest run -p r2-testkit --features softhsm --locked --profile ci -E 'binary(softhsm_fixture)'
+      - name: ML-DSA test suite (token ⇄ memory provider)
+        env:
+          # the tests fail on a token without ML-DSA instead of only checking it is hidden
+          R2_TEST_REQUIRE_ML_DSA: "1"
+        run: cargo nextest run -p r2-services --features softhsm --locked --profile ci -E 'binary(ml_dsa_softhsm)'
 
   msrv:
     runs-on: ubuntu-24.04

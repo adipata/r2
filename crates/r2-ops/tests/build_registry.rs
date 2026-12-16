@@ -75,6 +75,7 @@ fn test_custom_op_resolves_via_cli_name() {
         exportable: false,
         attributes: BTreeMap::new(),
         handle: None,
+        param_set: None,
     };
     assert_eq!(
         registry
@@ -105,6 +106,7 @@ fn custom_reusing_a_builtin_cli_name_is_shadowed_by_the_builtin() {
         exportable: true,
         attributes: BTreeMap::new(),
         handle: None,
+        param_set: None,
     };
     assert_eq!(
         registry.resolve_cli(Verb::Sign, &key, "cmac").unwrap().id,

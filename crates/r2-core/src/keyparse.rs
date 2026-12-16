@@ -32,6 +32,7 @@ use zeroize::Zeroizing;
 use crate::crypto::ensure_legacy_provider;
 use crate::error::{ConsoleError, Result};
 use crate::keys::{Curve, KeyAlgorithm, KeyClass, KeyMaterial};
+use crate::pqc;
 use crate::text::py_repr;
 use crate::x509info::{
     self, AlgParams, Asn1Error, Asn1Result, Classifier, Der, EcParams, EcParamsKind, O_AES128_CBC,
@@ -928,6 +929,42 @@ fn encrypted_pkcs8_private(data: &[u8], password: Option<&[u8]>) -> Pyca<PKey<Pr
 // Materials
 // ---------------------------------------------------------------------------------------
 
+/// A post-quantum private key (pqc.md PR 2: ML-DSA, RFC 9881 PKCS#8), which never goes
+/// through OpenSSL: `data` = the PKCS#8 re-encoded by `pqc::private_pkcs8` (same form).
+/// Ok(None) when `der` is not one.
+fn pq_private_material(der: &[u8]) -> Result<Option<KeyMaterial>> {
+    let Some(key) = pqc::parse_private_pkcs8(der)? else {
+        return Ok(None);
+    };
+    let data = pqc::private_pkcs8(
+        &key.param_set,
+        key.seed.as_deref().map(Vec::as_slice),
+        key.expanded.as_deref().map(Vec::as_slice),
+    )?;
+    Ok(Some(KeyMaterial {
+        algorithm: key.param_set.algorithm(),
+        key_class: KeyClass::Private,
+        data,
+        curve: None,
+        size_bits: None,
+        label_hint: None,
+    }))
+}
+
+/// A post-quantum public key (any SubjectPublicKeyInfo `pqc::parse_public_spki` knows):
+/// `data` = the SPKI as given. None when `der` is not one.
+fn pq_public_material(der: &[u8], label_hint: Option<String>) -> Option<KeyMaterial> {
+    let key = pqc::parse_public_spki(der)?;
+    Some(KeyMaterial {
+        algorithm: key.algorithm,
+        key_class: KeyClass::Public,
+        data: Zeroizing::new(der.to_vec()),
+        curve: None,
+        size_bits: None,
+        label_hint,
+    })
+}
+
 fn private_material(pkey: &PKey<Private>, label_hint: Option<String>) -> Result<KeyMaterial> {
     let (algorithm, curve, size_bits) = classify_key(pkey, Classifier::KeyParse, true)?;
     let data = Zeroizing::new(pkey.private_key_to_pkcs8().map_err(|err| {
@@ -972,8 +1009,13 @@ fn cert_material(der: &[u8], label_hint: Option<String>) -> Result<KeyMaterial> 
     let parts = x509info::load_certificate(der).map_err(|detail| {
         ConsoleError::key_parse(format!("certificate is not valid DER X.509: {detail}"))
     })?;
-    let pkey = x509info::cert_public_key(parts.spki, "certificate")?;
-    let (algorithm, curve, size_bits) = classify_key(&pkey, Classifier::KeyParse, false)?;
+    let (algorithm, curve, size_bits) = match pqc::parse_public_spki(parts.spki) {
+        Some(key) => (key.algorithm, None, None),
+        None => {
+            let pkey = x509info::cert_public_key(parts.spki, "certificate")?;
+            classify_key(&pkey, Classifier::KeyParse, false)?
+        }
+    };
     let label_hint = match label_hint {
         Some(label) => Some(label),
         None => x509info::subject_common_name(parts.subject).map_err(|detail| {
@@ -997,12 +1039,15 @@ fn csr_material(der: &[u8]) -> Result<KeyMaterial> {
             "certificate request is not valid DER X.509: {detail}"
         ))
     })?;
-    let pkey = x509info::cert_public_key(parts.spki, "certificate request")?;
     let label_hint = x509info::subject_common_name(parts.subject).map_err(|detail| {
         ConsoleError::key_parse(format!(
             "certificate request is not valid DER X.509: {detail}"
         ))
     })?;
+    if let Some(material) = pq_public_material(parts.spki, label_hint.clone()) {
+        return Ok(material);
+    }
+    let pkey = x509info::cert_public_key(parts.spki, "certificate request")?;
     public_material(&pkey, label_hint)
 }
 
@@ -1227,6 +1272,10 @@ fn parse_pem(data: &[u8], password: &mut Option<PasswordCallback<'_>>) -> Result
         }
         match expected {
             "PUBLIC KEY" => {
+                if let Some(material) = pq_public_material(&body.der, None) {
+                    materials.push(material);
+                    continue;
+                }
                 // pyca `load_pem_public_key` of a "PUBLIC KEY" block: an SPKI only.
                 let pkey = spki_public(&body.der)
                     .and_then(public_checks)
@@ -1336,6 +1385,11 @@ fn parse_pem_private(
         }
         None => {}
     }
+    if body.tag == "PRIVATE KEY"
+        && let Some(material) = pq_private_material(&body.der)?
+    {
+        return Ok(material);
+    }
     match pem_private_by_tag(&body.tag, &body.der, None) {
         Ok(pkey) => private_material(&pkey, None),
         Err(PycaError::Encrypted) => {
@@ -1357,6 +1411,13 @@ fn parse_der(
     data: &[u8],
     password: &mut Option<PasswordCallback<'_>>,
 ) -> Result<Option<Vec<KeyMaterial>>> {
+    // 0. post-quantum PKCS#8 / SPKI (r2 addition, §5.22): never OpenSSL's to parse
+    if let Some(material) = pq_private_material(data)? {
+        return Ok(Some(vec![material]));
+    }
+    if let Some(material) = pq_public_material(data, None) {
+        return Ok(Some(vec![material]));
+    }
     // 1. pyca `load_der_private_key(data, None)`: PKCS#8 / SEC1 / PKCS#1 / DSA; 2. an
     // EncryptedPrivateKeyInfo is its TypeError, which prompts and loads again.
     match load_der_private(data, None) {

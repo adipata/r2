@@ -24,6 +24,7 @@ fn info(label: &str, key_id: Option<&[u8]>, key_class: KeyClass, handle: u64) ->
         exportable: true,
         attributes: BTreeMap::new(),
         handle: Some(handle),
+        param_set: None,
     }
 }
 

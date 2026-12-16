@@ -96,7 +96,8 @@ impl FromStr for KeyClass {
     }
 }
 
-/// Token: "aes" | "rsa" | "ec" | "ec-edwards" | "ec-montgomery" | "generic" | "none" | "other".
+/// Token: "aes" | "rsa" | "ec" | "ec-edwards" | "ec-montgomery" | "generic" | "ml-kem" |
+/// "ml-dsa" | "slh-dsa" | "hss" | "xmss" | "xmssmt" | "none" | "other".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum KeyAlgorithm {
     Aes,
@@ -109,6 +110,20 @@ pub enum KeyAlgorithm {
     EcMontgomery,
     /// CKK_GENERIC_SECRET (HMAC keys); CKK_SHA*_HMAC key types fold here on read.
     Generic,
+    /// ML-KEM, FIPS 203 (CKK_ML_KEM). The six post-quantum types are recognised (listed,
+    /// described, public keys exported); no provider creates or operates on them yet
+    /// (pqc.md, PR 1).
+    MlKem,
+    /// ML-DSA, FIPS 204 (CKK_ML_DSA).
+    MlDsa,
+    /// SLH-DSA, FIPS 205 (CKK_SLH_DSA).
+    SlhDsa,
+    /// HSS/LMS, RFC 8554 (CKK_HSS). Stateful.
+    Hss,
+    /// XMSS, RFC 8391 (CKK_XMSS). Stateful.
+    Xmss,
+    /// XMSS^MT, RFC 8391 (CKK_XMSSMT). Stateful.
+    XmssMt,
     /// Data objects carry no algorithm. Always written qualified (`KeyAlgorithm::None`).
     None,
     /// PKCS#11 key type r2 cannot model — listing/info/delete/edit only, never operated on.
@@ -124,6 +139,12 @@ impl KeyAlgorithm {
             KeyAlgorithm::EcEdwards => "ec-edwards",
             KeyAlgorithm::EcMontgomery => "ec-montgomery",
             KeyAlgorithm::Generic => "generic",
+            KeyAlgorithm::MlKem => "ml-kem",
+            KeyAlgorithm::MlDsa => "ml-dsa",
+            KeyAlgorithm::SlhDsa => "slh-dsa",
+            KeyAlgorithm::Hss => "hss",
+            KeyAlgorithm::Xmss => "xmss",
+            KeyAlgorithm::XmssMt => "xmssmt",
             KeyAlgorithm::None => "none",
             KeyAlgorithm::Other => "other",
         }
@@ -137,12 +158,19 @@ impl KeyAlgorithm {
             KeyAlgorithm::EcEdwards => "KeyAlgorithm.EC_EDWARDS",
             KeyAlgorithm::EcMontgomery => "KeyAlgorithm.EC_MONTGOMERY",
             KeyAlgorithm::Generic => "KeyAlgorithm.GENERIC",
+            KeyAlgorithm::MlKem => "KeyAlgorithm.ML_KEM",
+            KeyAlgorithm::MlDsa => "KeyAlgorithm.ML_DSA",
+            KeyAlgorithm::SlhDsa => "KeyAlgorithm.SLH_DSA",
+            KeyAlgorithm::Hss => "KeyAlgorithm.HSS",
+            KeyAlgorithm::Xmss => "KeyAlgorithm.XMSS",
+            KeyAlgorithm::XmssMt => "KeyAlgorithm.XMSSMT",
             KeyAlgorithm::None => "KeyAlgorithm.NONE",
             KeyAlgorithm::Other => "KeyAlgorithm.OTHER",
         }
     }
-    /// CKK_AES, CKK_RSA, CKK_EC, CKK_EC_EDWARDS, CKK_EC_MONTGOMERY, CKK_GENERIC_SECRET;
-    /// None for `None`/`Other`.
+    /// CKK_AES, CKK_RSA, CKK_EC, CKK_EC_EDWARDS, CKK_EC_MONTGOMERY, CKK_GENERIC_SECRET,
+    /// CKK_ML_KEM, CKK_ML_DSA, CKK_SLH_DSA, CKK_HSS, CKK_XMSS, CKK_XMSSMT; None for
+    /// `None`/`Other`.
     pub fn ckk_symbol(self) -> Option<&'static str> {
         match self {
             KeyAlgorithm::Aes => Some("CKK_AES"),
@@ -151,12 +179,38 @@ impl KeyAlgorithm {
             KeyAlgorithm::EcEdwards => Some("CKK_EC_EDWARDS"),
             KeyAlgorithm::EcMontgomery => Some("CKK_EC_MONTGOMERY"),
             KeyAlgorithm::Generic => Some("CKK_GENERIC_SECRET"),
+            KeyAlgorithm::MlKem => Some("CKK_ML_KEM"),
+            KeyAlgorithm::MlDsa => Some("CKK_ML_DSA"),
+            KeyAlgorithm::SlhDsa => Some("CKK_SLH_DSA"),
+            KeyAlgorithm::Hss => Some("CKK_HSS"),
+            KeyAlgorithm::Xmss => Some("CKK_XMSS"),
+            KeyAlgorithm::XmssMt => Some("CKK_XMSSMT"),
             KeyAlgorithm::None | KeyAlgorithm::Other => None,
         }
     }
     /// False for `None` and `Other` (c2 NON_CREATABLE_ALGORITHMS).
     pub fn is_creatable(self) -> bool {
         !matches!(self, KeyAlgorithm::None | KeyAlgorithm::Other)
+    }
+    /// MlKem | MlDsa | SlhDsa | Hss | Xmss | XmssMt.
+    pub fn is_post_quantum(self) -> bool {
+        matches!(
+            self,
+            KeyAlgorithm::MlKem
+                | KeyAlgorithm::MlDsa
+                | KeyAlgorithm::SlhDsa
+                | KeyAlgorithm::Hss
+                | KeyAlgorithm::Xmss
+                | KeyAlgorithm::XmssMt
+        )
+    }
+    /// Hss | Xmss | XmssMt: every signature consumes one-time state, so a private key of
+    /// these types must never be copied, exported or restored (pqc.md §6.6).
+    pub fn is_stateful(self) -> bool {
+        matches!(
+            self,
+            KeyAlgorithm::Hss | KeyAlgorithm::Xmss | KeyAlgorithm::XmssMt
+        )
     }
     /// Ec | EcEdwards | EcMontgomery (the keyparse "ec" hint family).
     pub fn is_ec_family(self) -> bool {
@@ -184,13 +238,19 @@ impl FromStr for KeyAlgorithm {
 
 impl KeyAlgorithm {
     /// Declaration order (c2 enum order) — the FromStr search space.
-    const ALL: [KeyAlgorithm; 8] = [
+    const ALL: [KeyAlgorithm; 14] = [
         KeyAlgorithm::Aes,
         KeyAlgorithm::Rsa,
         KeyAlgorithm::Ec,
         KeyAlgorithm::EcEdwards,
         KeyAlgorithm::EcMontgomery,
         KeyAlgorithm::Generic,
+        KeyAlgorithm::MlKem,
+        KeyAlgorithm::MlDsa,
+        KeyAlgorithm::SlhDsa,
+        KeyAlgorithm::Hss,
+        KeyAlgorithm::Xmss,
+        KeyAlgorithm::XmssMt,
         KeyAlgorithm::None,
         KeyAlgorithm::Other,
     ];
@@ -283,6 +343,293 @@ impl FromStr for Curve {
     }
 }
 
+/// The twelve SLH-DSA parameter sets of FIPS 205, in CKP_SLH_DSA_* order (values 1..=12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SlhDsaSet {
+    Sha2_128s,
+    Shake128s,
+    Sha2_128f,
+    Shake128f,
+    Sha2_192s,
+    Shake192s,
+    Sha2_192f,
+    Shake192f,
+    Sha2_256s,
+    Shake256s,
+    Sha2_256f,
+    Shake256f,
+}
+
+impl SlhDsaSet {
+    /// CKP order: `ALL[i]` has CKA_PARAMETER_SET value `i + 1`.
+    pub const ALL: [SlhDsaSet; 12] = [
+        SlhDsaSet::Sha2_128s,
+        SlhDsaSet::Shake128s,
+        SlhDsaSet::Sha2_128f,
+        SlhDsaSet::Shake128f,
+        SlhDsaSet::Sha2_192s,
+        SlhDsaSet::Shake192s,
+        SlhDsaSet::Sha2_192f,
+        SlhDsaSet::Shake192f,
+        SlhDsaSet::Sha2_256s,
+        SlhDsaSet::Shake256s,
+        SlhDsaSet::Sha2_256f,
+        SlhDsaSet::Shake256f,
+    ];
+    /// FIPS 205 name without the "SLH-DSA-" prefix: "SHA2-128s" … "SHAKE-256f".
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SlhDsaSet::Sha2_128s => "SHA2-128s",
+            SlhDsaSet::Shake128s => "SHAKE-128s",
+            SlhDsaSet::Sha2_128f => "SHA2-128f",
+            SlhDsaSet::Shake128f => "SHAKE-128f",
+            SlhDsaSet::Sha2_192s => "SHA2-192s",
+            SlhDsaSet::Shake192s => "SHAKE-192s",
+            SlhDsaSet::Sha2_192f => "SHA2-192f",
+            SlhDsaSet::Shake192f => "SHAKE-192f",
+            SlhDsaSet::Sha2_256s => "SHA2-256s",
+            SlhDsaSet::Shake256s => "SHAKE-256s",
+            SlhDsaSet::Sha2_256f => "SHA2-256f",
+            SlhDsaSet::Shake256f => "SHAKE-256f",
+        }
+    }
+}
+
+/// Shape of an HSS key (RFC 8554): the number of levels and the LMS / LM-OTS type of each
+/// level, as the IANA "Leighton-Micali Signatures" registry numbers (RFC 8554, RFC 9858).
+/// A public key names only its top level, so `lms_types`/`lmots_types` then hold one entry
+/// whatever `levels` is; a PKCS#11 private key holds one entry per level.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HssParams {
+    pub levels: u32,
+    pub lms_types: Vec<u32>,
+    pub lmots_types: Vec<u32>,
+}
+
+/// A post-quantum parameter set (pqc.md §2.3). ML-KEM, ML-DSA and SLH-DSA sets are the
+/// PKCS#11 3.2 CKP_* values; XMSS and XMSS^MT sets are the IANA parameter-set identifiers of
+/// RFC 8391 / SP 800-208 (1..=0x15 and 1..=0x38), which is also what CKA_PARAMETER_SET
+/// holds; HSS has no single identifier.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ParamSet {
+    MlKem512,
+    MlKem768,
+    MlKem1024,
+    MlDsa44,
+    MlDsa65,
+    MlDsa87,
+    SlhDsa(SlhDsaSet),
+    Hss(HssParams),
+    /// Only identifiers `xmss_set_name` knows are ever constructed by r2.
+    Xmss(u32),
+    XmssMt(u32),
+}
+
+impl ParamSet {
+    pub fn algorithm(&self) -> KeyAlgorithm {
+        match self {
+            ParamSet::MlKem512 | ParamSet::MlKem768 | ParamSet::MlKem1024 => KeyAlgorithm::MlKem,
+            ParamSet::MlDsa44 | ParamSet::MlDsa65 | ParamSet::MlDsa87 => KeyAlgorithm::MlDsa,
+            ParamSet::SlhDsa(_) => KeyAlgorithm::SlhDsa,
+            ParamSet::Hss(_) => KeyAlgorithm::Hss,
+            ParamSet::Xmss(_) => KeyAlgorithm::Xmss,
+            ParamSet::XmssMt(_) => KeyAlgorithm::XmssMt,
+        }
+    }
+    /// The CKA_PARAMETER_SET value; None for HSS (described by the CKA_HSS_* attributes).
+    pub fn ckp(&self) -> Option<u64> {
+        Some(match self {
+            ParamSet::MlKem512 | ParamSet::MlDsa44 => 1,
+            ParamSet::MlKem768 | ParamSet::MlDsa65 => 2,
+            ParamSet::MlKem1024 | ParamSet::MlDsa87 => 3,
+            ParamSet::SlhDsa(set) => {
+                let at = SlhDsaSet::ALL.iter().position(|s| s == set).unwrap_or(0);
+                u64::try_from(at).unwrap_or(0) + 1
+            }
+            ParamSet::Hss(_) => return None,
+            ParamSet::Xmss(id) | ParamSet::XmssMt(id) => u64::from(*id),
+        })
+    }
+    /// The set a CKA_PARAMETER_SET `value` names for a key of `algorithm` (the CKP values
+    /// overlap across key types). None for an unknown value, and for every algorithm
+    /// without CKA_PARAMETER_SET (HSS included).
+    pub fn from_ckp(algorithm: KeyAlgorithm, value: u64) -> Option<ParamSet> {
+        match (algorithm, value) {
+            (KeyAlgorithm::MlKem, 1) => Some(ParamSet::MlKem512),
+            (KeyAlgorithm::MlKem, 2) => Some(ParamSet::MlKem768),
+            (KeyAlgorithm::MlKem, 3) => Some(ParamSet::MlKem1024),
+            (KeyAlgorithm::MlDsa, 1) => Some(ParamSet::MlDsa44),
+            (KeyAlgorithm::MlDsa, 2) => Some(ParamSet::MlDsa65),
+            (KeyAlgorithm::MlDsa, 3) => Some(ParamSet::MlDsa87),
+            (KeyAlgorithm::SlhDsa, 1..=12) => usize::try_from(value - 1)
+                .ok()
+                .and_then(|at| SlhDsaSet::ALL.get(at))
+                .map(|set| ParamSet::SlhDsa(*set)),
+            (KeyAlgorithm::Xmss | KeyAlgorithm::XmssMt, _) => {
+                let id = u32::try_from(value).ok()?;
+                let multi_tree = algorithm == KeyAlgorithm::XmssMt;
+                xmss_set_name(id, multi_tree).map(|_| {
+                    if multi_tree {
+                        ParamSet::XmssMt(id)
+                    } else {
+                        ParamSet::Xmss(id)
+                    }
+                })
+            }
+            _ => None,
+        }
+    }
+    /// Display name, also the `keys` size/curve cell: "ML-KEM-768", "ML-DSA-65",
+    /// "SLH-DSA-SHA2-128s", "XMSS-SHA2_10_256", "XMSSMT-SHA2_20/2_256", and for HSS
+    /// "HSS L2 H10/W8" (levels, then the LMS height and LM-OTS Winternitz width of each
+    /// distinct level joined by ','; a hash other than SHA-256 with 32-byte output adds
+    /// " SHA256-192", " SHAKE256-256" or " SHAKE256-192"). An XMSS identifier or LMS type
+    /// r2 does not know is shown as "0x…".
+    pub fn name(&self) -> String {
+        match self {
+            ParamSet::MlKem512 => "ML-KEM-512".to_owned(),
+            ParamSet::MlKem768 => "ML-KEM-768".to_owned(),
+            ParamSet::MlKem1024 => "ML-KEM-1024".to_owned(),
+            ParamSet::MlDsa44 => "ML-DSA-44".to_owned(),
+            ParamSet::MlDsa65 => "ML-DSA-65".to_owned(),
+            ParamSet::MlDsa87 => "ML-DSA-87".to_owned(),
+            ParamSet::SlhDsa(set) => format!("SLH-DSA-{}", set.as_str()),
+            ParamSet::Hss(params) => hss_name(params),
+            ParamSet::Xmss(id) => {
+                xmss_set_name(*id, false).unwrap_or_else(|| format!("XMSS 0x{id:08x}"))
+            }
+            ParamSet::XmssMt(id) => {
+                xmss_set_name(*id, true).unwrap_or_else(|| format!("XMSSMT 0x{id:08x}"))
+            }
+        }
+    }
+}
+impl fmt::Display for ParamSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name())
+    }
+}
+
+/// (hash tag, tree height) of an LMS type: RFC 8554 SHA-256/M32 (5..=9), RFC 9858
+/// SHA-256/M24 (0x0A..=0x0E), SHAKE256/M32 (0x0F..=0x13), SHAKE256/M24 (0x14..=0x18).
+pub fn lms_type_info(lms_type: u32) -> Option<(&'static str, u32)> {
+    let (tag, first) = match lms_type {
+        0x05..=0x09 => ("SHA256-256", 0x05),
+        0x0A..=0x0E => ("SHA256-192", 0x0A),
+        0x0F..=0x13 => ("SHAKE256-256", 0x0F),
+        0x14..=0x18 => ("SHAKE256-192", 0x14),
+        _ => return None,
+    };
+    Some((tag, 5 * (lms_type - first + 1)))
+}
+
+/// (hash tag, Winternitz width) of an LM-OTS type: SHA-256/N32 (1..=4), SHA-256/N24
+/// (5..=8), SHAKE256/N32 (9..=0x0C), SHAKE256/N24 (0x0D..=0x10); widths 1, 2, 4, 8.
+pub fn lmots_type_info(lmots_type: u32) -> Option<(&'static str, u32)> {
+    let (tag, first) = match lmots_type {
+        0x01..=0x04 => ("SHA256-256", 0x01),
+        0x05..=0x08 => ("SHA256-192", 0x05),
+        0x09..=0x0C => ("SHAKE256-256", 0x09),
+        0x0D..=0x10 => ("SHAKE256-192", 0x0D),
+        _ => return None,
+    };
+    Some((tag, 1 << (lmots_type - first)))
+}
+
+fn hss_name(params: &HssParams) -> String {
+    fn cells(types: &[u32], prefix: &str, info: fn(u32) -> Option<(&'static str, u32)>) -> String {
+        let mut names: Vec<String> = types
+            .iter()
+            .map(|code| match info(*code) {
+                Some((_, n)) => format!("{prefix}{n}"),
+                None => format!("0x{code:x}"),
+            })
+            .collect();
+        if names.windows(2).all(|pair| pair[0] == pair[1]) {
+            names.truncate(1);
+        }
+        if names.is_empty() {
+            "?".to_owned()
+        } else {
+            names.join(",")
+        }
+    }
+    let mut text = format!(
+        "HSS L{} {}/{}",
+        params.levels,
+        cells(&params.lms_types, "H", lms_type_info),
+        cells(&params.lmots_types, "W", lmots_type_info),
+    );
+    let tag = params
+        .lms_types
+        .first()
+        .and_then(|code| lms_type_info(*code))
+        .map(|(tag, _)| tag);
+    if let Some(tag) = tag.filter(|tag| *tag != "SHA256-256") {
+        text.push(' ');
+        text.push_str(tag);
+    }
+    text
+}
+
+/// IANA name of an XMSS (`multi_tree` false, RFC 8391 ids 1..=0x0C and SP 800-208 ids
+/// 0x0D..=0x15) or XMSS^MT (`multi_tree` true, 1..=0x20 and 0x21..=0x38) parameter-set
+/// identifier: "XMSS-SHA2_10_256", "XMSS-SHAKE_20_512", "XMSS-SHAKE256_16_192",
+/// "XMSSMT-SHA2_20/2_256", … None for any other identifier.
+pub fn xmss_set_name(id: u32, multi_tree: bool) -> Option<String> {
+    // (first id, hash name, output bits) of each block, in identifier order
+    const XMSS_BLOCKS: [(u32, &str, u32); 7] = [
+        (0x01, "SHA2", 256),
+        (0x04, "SHA2", 512),
+        (0x07, "SHAKE", 256),
+        (0x0A, "SHAKE", 512),
+        (0x0D, "SHA2", 192),
+        (0x10, "SHAKE256", 256),
+        (0x13, "SHAKE256", 192),
+    ];
+    const XMSSMT_BLOCKS: [(u32, &str, u32); 7] = [
+        (0x01, "SHA2", 256),
+        (0x09, "SHA2", 512),
+        (0x11, "SHAKE", 256),
+        (0x19, "SHAKE", 512),
+        (0x21, "SHA2", 192),
+        (0x29, "SHAKE256", 256),
+        (0x31, "SHAKE256", 192),
+    ];
+    const HEIGHTS: [u32; 3] = [10, 16, 20];
+    const TREES: [(u32, u32); 8] = [
+        (20, 2),
+        (20, 4),
+        (40, 2),
+        (40, 4),
+        (40, 8),
+        (60, 3),
+        (60, 6),
+        (60, 12),
+    ];
+    let (blocks, per_block) = if multi_tree {
+        (&XMSSMT_BLOCKS, 8)
+    } else {
+        (&XMSS_BLOCKS, 3)
+    };
+    let (first, hash, bits) = blocks
+        .iter()
+        .rev()
+        .find(|(first, _, _)| id >= *first)
+        .copied()?;
+    let at = usize::try_from(id - first).ok()?;
+    if at >= per_block {
+        return None;
+    }
+    if multi_tree {
+        let (height, layers) = TREES.get(at)?;
+        Some(format!("XMSSMT-{hash}_{height}/{layers}_{bits}"))
+    } else {
+        let height = HEIGHTS.get(at)?;
+        Some(format!("XMSS-{hash}_{height}_{bits}"))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct KeyRef {
     /// Provider instance name.
@@ -347,6 +694,10 @@ pub struct KeyInfo {
     /// Pkcs11Provider to re-target the EXACT object among same-label/id/class twins (no
     /// unique match → AmbiguousKey, never a silent first match). Memory: None.
     pub handle: Option<u64>,
+    /// Post-quantum parameter set (PKCS#11: CKA_PARAMETER_SET, or the CKA_HSS_* attributes;
+    /// certificates: from the embedded public key). None for every other algorithm, and
+    /// when a token reports a set r2 does not know.
+    pub param_set: Option<ParamSet>,
 }
 
 /// Parsed key material in a §4.3 canonical format. `Debug` is implemented by hand and

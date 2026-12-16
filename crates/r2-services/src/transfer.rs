@@ -69,6 +69,15 @@ pub fn copy_key(
     let dest_label = label.unwrap_or(&key.key_ref.label);
     require_auth(source)?;
     require_auth(dest)?;
+    if key.algorithm.is_post_quantum() {
+        return Err(
+            if key.algorithm.is_stateful() && key.key_class == KeyClass::Private {
+                r2_core::pqc::stateful_refusal(key.algorithm, "copied")
+            } else {
+                r2_core::pqc::unsupported(key.algorithm, "copy")
+            },
+        );
+    }
     if key.algorithm == KeyAlgorithm::Other {
         let key_type = key
             .attributes
@@ -733,6 +742,7 @@ mod tests {
             exportable: true,
             attributes,
             handle: None,
+            param_set: None,
         };
         let rows = data_attr_rows(&source);
         let summary: Vec<(&str, AttrKind, AttrValue)> = rows

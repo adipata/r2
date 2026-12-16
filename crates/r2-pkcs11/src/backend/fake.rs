@@ -194,7 +194,9 @@ pub(crate) fn spec_ckm(spec: &MechSpec) -> u64 {
         | MechSpec::Gcm { ckm, .. }
         | MechSpec::Oaep { ckm, .. }
         | MechSpec::Pss { ckm, .. }
-        | MechSpec::Eddsa { ckm, .. } => *ckm,
+        | MechSpec::Eddsa { ckm, .. }
+        | MechSpec::SignContext { ckm, .. }
+        | MechSpec::HashSignContext { ckm, .. } => *ckm,
         MechSpec::Ctr { .. } => w(sys::CKM_AES_CTR),
         MechSpec::Ecdh1 { .. } => w(sys::CKM_ECDH1_DERIVE),
     }
@@ -1096,16 +1098,36 @@ impl Backend for FakeBackend {
         if let Some(params) = pub_attrs.get(&w(sys::CKA_EC_PARAMS)) {
             shared.push((w(sys::CKA_EC_PARAMS), params.clone()));
         }
+        // ML-DSA (PKCS#11 3.2): the parameter set is on both halves, the raw public key is
+        // the public half's CKA_VALUE.
+        let ml_dsa_public_len = pub_attrs
+            .get(&w(sys::CKA_PARAMETER_SET))
+            .filter(|_| spec_ckm(mech) == w(sys::CKM_ML_DSA_KEY_PAIR_GEN))
+            .map(|set| match decode_ulong(set) {
+                1 => 1312,
+                2 => 1952,
+                _ => 2592,
+            });
+        if let Some(set) = pub_attrs.get(&w(sys::CKA_PARAMETER_SET)) {
+            shared.push((w(sys::CKA_PARAMETER_SET), set.clone()));
+        }
         let mut point = vec![0x04];
         point.extend(keystream(&secret, b"point", 64));
         for (code, value) in &shared {
             pub_attrs.insert(*code, value.clone());
             priv_attrs.insert(*code, value.clone());
         }
-        pub_attrs.insert(
-            w(sys::CKA_EC_POINT),
-            r2_core::der::wrap_octet_string(&point),
-        );
+        match ml_dsa_public_len {
+            Some(len) => {
+                pub_attrs.insert(w(sys::CKA_VALUE), keystream(&secret, b"ml-dsa", len));
+            }
+            None => {
+                pub_attrs.insert(
+                    w(sys::CKA_EC_POINT),
+                    r2_core::der::wrap_octet_string(&point),
+                );
+            }
+        }
         let public_handle = self.store(slot, pub_attrs, secret.clone());
         let private_handle = self.store(slot, priv_attrs, secret);
         self.committed("generate_key_pair", (public_handle, private_handle))

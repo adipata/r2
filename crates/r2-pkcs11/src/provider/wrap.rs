@@ -157,6 +157,9 @@ impl Pkcs11Provider {
         reject_non_key(wrapping_key, "unwrap_key")?;
         let result_class = request.result_class;
         let result_algorithm = request.result_algorithm;
+        if result_algorithm.is_post_quantum() {
+            return Err(r2_core::pqc::unsupported(result_algorithm, "unwrapping"));
+        }
         if matches!(result_algorithm, KeyAlgorithm::None | KeyAlgorithm::Other) {
             return Err(ConsoleError::param(
                 format!("cannot unwrap into {} keys", result_algorithm.as_str()),

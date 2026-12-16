@@ -1018,7 +1018,10 @@ fn ops_table_rows_follow_merge_order() {
         ("sign", "ecdsa"),
         ("sign", "eddsa"),
         ("sign", "gmac"),
+        ("sign", "hash-ml-dsa"),
         ("sign", "hmac"),
+        ("sign", "ml-dsa"),
+        ("sign", "ml-dsa-extmu"),
         ("sign", "pkcs1"),
         ("sign", "pss"),
         ("sign", "raw"),
@@ -1026,7 +1029,10 @@ fn ops_table_rows_follow_merge_order() {
         ("verify", "ecdsa"),
         ("verify", "eddsa"),
         ("verify", "gmac"),
+        ("verify", "hash-ml-dsa"),
         ("verify", "hmac"),
+        ("verify", "ml-dsa"),
+        ("verify", "ml-dsa-extmu"),
         ("verify", "pkcs1"),
         ("verify", "pss"),
         ("verify", "raw"),
@@ -1075,7 +1081,7 @@ fn probe_keys_span_every_family() {
             )
         })
         .collect();
-    use KeyAlgorithm::{Aes, Ec, EcEdwards, EcMontgomery, Generic, Rsa};
+    use KeyAlgorithm::{Aes, Ec, EcEdwards, EcMontgomery, Generic, MlDsa, Rsa};
     use KeyClass::{Private, Public, Secret};
     assert_eq!(
         shape,
@@ -1098,6 +1104,8 @@ fn probe_keys_span_every_family() {
             (EcMontgomery, Public, Some("x25519")),
             (EcMontgomery, Private, Some("x448")),
             (EcMontgomery, Public, Some("x448")),
+            (MlDsa, Private, None),
+            (MlDsa, Public, None),
         ]
     );
     assert!(probes.iter().all(|info| info.key_ref.display() == "mem:?"));

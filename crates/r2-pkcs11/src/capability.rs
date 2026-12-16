@@ -10,6 +10,25 @@ use r2_provider::mechanism as m;
 /// preference order.
 pub(crate) const EDDSA_VENDOR_CKMS: [u64; 2] = [0x8000_0C03, 0x8000_0C02];
 
+/// Thales Luna's vendor mechanism that signs a caller-computed ML-DSA message
+/// representative μ (firmware 7.9+; spec §5.22). PKCS#11 3.2 has no standard one.
+pub(crate) const CKM_EXTMU_ML_DSA: u64 = 0x8000_0175;
+
+/// HashML-DSA pre-hash name (`r2_core::pqc::PREHASHES`) → the combined
+/// CKM_HASH_ML_DSA_<hash> that hashes the message on the token.
+pub(crate) const HASH_ML_DSA_CKMS: [(&str, u64); 10] = [
+    ("sha224", 0x23),
+    ("sha256", 0x24),
+    ("sha384", 0x25),
+    ("sha512", 0x26),
+    ("sha3-224", 0x27),
+    ("sha3-256", 0x28),
+    ("sha3-384", 0x29),
+    ("sha3-512", 0x2A),
+    ("shake128", 0x2B),
+    ("shake256", 0x2C),
+];
+
 thread_local! {
     /// Every vendor CKM (≥ CKM_VENDOR_DEFINED) any token listed in this process — the
     /// entries PyKCS11's `getMechanismList` adds to its global `CKM` table.
@@ -115,6 +134,13 @@ pub(crate) fn fold_sources() -> Vec<(&'static str, Vec<u64>)> {
                 ckm(sys::CKM_AES_KEY_WRAP_KWP),
             ],
         ),
+        (m::ML_DSA, vec![ckm(sys::CKM_ML_DSA)]),
+        (
+            m::HASH_ML_DSA,
+            std::iter::once(ckm(sys::CKM_HASH_ML_DSA))
+                .chain(HASH_ML_DSA_CKMS.iter().map(|(_, code)| *code))
+                .collect(),
+        ),
         // RSA-AES-KEY-WRAP: never advertised (§4.5.5, §11 D6).
     ]
 }
@@ -138,6 +164,10 @@ pub(crate) fn fold_mechanisms_with(
     }
     if eddsa_ckm(codes, eddsa_vendor_ckms).is_some() {
         names.insert(m::EDDSA.to_string());
+    }
+    // a vendor code: trusted only beside the standard ML-DSA mechanism
+    if codes.contains(&CKM_EXTMU_ML_DSA) && codes.contains(&ckm(sys::CKM_ML_DSA)) {
+        names.insert(m::ML_DSA_EXTMU.to_string());
     }
     for (raw_ckm, op_id) in custom {
         if codes.contains(raw_ckm) {

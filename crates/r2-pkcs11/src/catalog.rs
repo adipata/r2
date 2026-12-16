@@ -2,16 +2,35 @@
 //! only. The tables EQUAL PyKCS11 1.5.18's dictionaries (c2's pinned binding), generated
 //! by `parity/generate_pkcs11_names.py`; codes PyKCS11 cannot name render with c2's
 //! fallbacks (`CKR_0x%08X`, `0x%08x`).
+//!
+//! PyKCS11 1.5.18 stops at PKCS#11 3.0. The post-quantum names of PKCS#11 3.2 (pqc.md §2)
+//! live in the hand-written `V32_*` tables at the end of this file, and every lookup
+//! falls back to them.
 pub use r2_core::catalog::{CKA_CATALOG, CatalogEntry, cka, cka_by_code};
 use std::borrow::Cow;
 
-/// Value of a `CKO_`/`CKK_`/`CKC_`/`CKM_` name in PyKCS11's dicts (symbolic template ULONGs
-/// resolve here); None for any other name (→ Param at conversion, §4.7).
+/// Value of a `CKO_`/`CKK_`/`CKC_`/`CKM_` name in PyKCS11's dicts, or of a PKCS#11 3.2
+/// post-quantum `CKK_`/`CKM_`/`CKP_` name (symbolic template ULONGs resolve here); None for
+/// any other name (→ Param at conversion, §4.7).
 pub fn symbol_value(name: &str) -> Option<u64> {
     SYMBOLS
         .binary_search_by(|(n, _)| (*n).cmp(name))
         .ok()
         .map(|i| SYMBOLS[i].1)
+        .or_else(|| {
+            [&V32_CKK_NAMES[..], &V32_CKM_NAMES[..], &V32_CKP_NAMES[..]]
+                .into_iter()
+                .flatten()
+                .find(|(_, known)| *known == name)
+                .map(|(code, _)| *code)
+        })
+}
+
+fn v32(table: &'static [(u64, &'static str)], code: u64) -> Option<&'static str> {
+    table
+        .iter()
+        .find(|(known, _)| *known == code)
+        .map(|(_, name)| *name)
 }
 
 fn reverse(table: &'static [(u64, &'static str)], code: u64) -> Option<&'static str> {
@@ -26,24 +45,40 @@ pub fn cko_name(code: u64) -> Option<&'static str> {
     reverse(&CKO_NAMES, code)
 }
 pub fn ckk_name(code: u64) -> Option<&'static str> {
-    reverse(&CKK_NAMES, code)
+    reverse(&CKK_NAMES, code).or_else(|| v32(&V32_CKK_NAMES, code))
 }
 pub fn ckc_name(code: u64) -> Option<&'static str> {
     reverse(&CKC_NAMES, code)
 }
 pub fn ckm_name(code: u64) -> Option<&'static str> {
-    reverse(&CKM_NAMES, code)
+    reverse(&CKM_NAMES, code).or_else(|| v32(&V32_CKM_NAMES, code))
+}
+/// The `CKP_*` name of a CKA_PARAMETER_SET `value` on a key of type `ckk` (the values
+/// overlap across key types). None for XMSS / XMSS^MT (PKCS#11 3.2 defines no CKP names for
+/// them), any other key type, and unknown values.
+pub fn ckp_name(ckk: u64, value: u64) -> Option<&'static str> {
+    let prefix = match v32(&V32_CKK_NAMES, ckk)? {
+        "CKK_ML_KEM" => "CKP_ML_KEM_",
+        "CKK_ML_DSA" => "CKP_ML_DSA_",
+        "CKK_SLH_DSA" => "CKP_SLH_DSA_",
+        _ => return None,
+    };
+    V32_CKP_NAMES
+        .iter()
+        .find(|(code, name)| *code == value && name.starts_with(prefix))
+        .map(|(_, name)| *name)
 }
 /// PyKCS11's CKR name, else "CKR_0x%08X" of the low 32 bits (c2 `_translate`).
 pub fn ckr_name(code: u64) -> Cow<'static, str> {
-    match reverse(&CKR_NAMES, code) {
+    match ckr_name_known(code) {
         Some(name) => Cow::Borrowed(name),
         None => Cow::Owned(format!("CKR_0x{:08X}", code & 0xFFFF_FFFF)),
     }
 }
-/// PyKCS11's CKR name only (None when PyKCS11 has none) — PyKCS11Error text rendering.
+/// PyKCS11's CKR name, or the PKCS#11 3.2 one (None when neither has one) — PyKCS11Error
+/// text rendering.
 pub(crate) fn ckr_name_known(code: u64) -> Option<&'static str> {
-    reverse(&CKR_NAMES, code)
+    reverse(&CKR_NAMES, code).or_else(|| v32(&V32_CKR_NAMES, code))
 }
 /// `KeyInfo.attributes["CKA_KEY_TYPE"]` / template rows: ckk_name, else "0x%08x" (lower-case,
 /// c2 `_ckk_symbol`).
@@ -1143,3 +1178,75 @@ pub(crate) const CKR_NAMES: [(u64, &str); 93] = [
     (0x200, "CKR_FUNCTION_REJECTED"),
 ];
 // END GENERATED PyKCS11 tables
+
+// PKCS#11 3.2 post-quantum names (pqc.md §2.2, §2.3), from the OASIS 3.2 headers. Hand
+// written: the generator above only knows PyKCS11. None of these codes is in its tables.
+pub(crate) const V32_CKK_NAMES: [(u64, &str); 6] = [
+    (0x46, "CKK_HSS"),
+    (0x47, "CKK_XMSS"),
+    (0x48, "CKK_XMSSMT"),
+    (0x49, "CKK_ML_KEM"),
+    (0x4A, "CKK_ML_DSA"),
+    (0x4B, "CKK_SLH_DSA"),
+];
+pub(crate) const V32_CKM_NAMES: [(u64, &str); 34] = [
+    (0x0F, "CKM_ML_KEM_KEY_PAIR_GEN"),
+    (0x17, "CKM_ML_KEM"),
+    (0x1C, "CKM_ML_DSA_KEY_PAIR_GEN"),
+    (0x1D, "CKM_ML_DSA"),
+    (0x1F, "CKM_HASH_ML_DSA"),
+    (0x23, "CKM_HASH_ML_DSA_SHA224"),
+    (0x24, "CKM_HASH_ML_DSA_SHA256"),
+    (0x25, "CKM_HASH_ML_DSA_SHA384"),
+    (0x26, "CKM_HASH_ML_DSA_SHA512"),
+    (0x27, "CKM_HASH_ML_DSA_SHA3_224"),
+    (0x28, "CKM_HASH_ML_DSA_SHA3_256"),
+    (0x29, "CKM_HASH_ML_DSA_SHA3_384"),
+    (0x2A, "CKM_HASH_ML_DSA_SHA3_512"),
+    (0x2B, "CKM_HASH_ML_DSA_SHAKE128"),
+    (0x2C, "CKM_HASH_ML_DSA_SHAKE256"),
+    (0x2D, "CKM_SLH_DSA_KEY_PAIR_GEN"),
+    (0x2E, "CKM_SLH_DSA"),
+    (0x34, "CKM_HASH_SLH_DSA"),
+    (0x36, "CKM_HASH_SLH_DSA_SHA224"),
+    (0x37, "CKM_HASH_SLH_DSA_SHA256"),
+    (0x38, "CKM_HASH_SLH_DSA_SHA384"),
+    (0x39, "CKM_HASH_SLH_DSA_SHA512"),
+    (0x3A, "CKM_HASH_SLH_DSA_SHA3_224"),
+    (0x3B, "CKM_HASH_SLH_DSA_SHA3_256"),
+    (0x3C, "CKM_HASH_SLH_DSA_SHA3_384"),
+    (0x3D, "CKM_HASH_SLH_DSA_SHA3_512"),
+    (0x3E, "CKM_HASH_SLH_DSA_SHAKE128"),
+    (0x3F, "CKM_HASH_SLH_DSA_SHAKE256"),
+    (0x4032, "CKM_HSS_KEY_PAIR_GEN"),
+    (0x4033, "CKM_HSS"),
+    (0x4034, "CKM_XMSS_KEY_PAIR_GEN"),
+    (0x4035, "CKM_XMSSMT_KEY_PAIR_GEN"),
+    (0x4036, "CKM_XMSS"),
+    (0x4037, "CKM_XMSSMT"),
+];
+/// CKA_PARAMETER_SET values. They overlap across key types (`ckp_name` picks by type).
+pub(crate) const V32_CKP_NAMES: [(u64, &str); 18] = [
+    (0x1, "CKP_ML_KEM_512"),
+    (0x2, "CKP_ML_KEM_768"),
+    (0x3, "CKP_ML_KEM_1024"),
+    (0x1, "CKP_ML_DSA_44"),
+    (0x2, "CKP_ML_DSA_65"),
+    (0x3, "CKP_ML_DSA_87"),
+    (0x1, "CKP_SLH_DSA_SHA2_128S"),
+    (0x2, "CKP_SLH_DSA_SHAKE_128S"),
+    (0x3, "CKP_SLH_DSA_SHA2_128F"),
+    (0x4, "CKP_SLH_DSA_SHAKE_128F"),
+    (0x5, "CKP_SLH_DSA_SHA2_192S"),
+    (0x6, "CKP_SLH_DSA_SHAKE_192S"),
+    (0x7, "CKP_SLH_DSA_SHA2_192F"),
+    (0x8, "CKP_SLH_DSA_SHAKE_192F"),
+    (0x9, "CKP_SLH_DSA_SHA2_256S"),
+    (0xA, "CKP_SLH_DSA_SHAKE_256S"),
+    (0xB, "CKP_SLH_DSA_SHA2_256F"),
+    (0xC, "CKP_SLH_DSA_SHAKE_256F"),
+];
+pub(crate) const V32_CKR_NAMES: [(u64, &str); 2] = [
+    (0x203, "CKR_KEY_EXHAUSTED"),
+    (0x209, "CKR_PARAMETER_SET_NOT_SUPPORTED"),
+];

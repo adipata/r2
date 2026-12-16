@@ -92,6 +92,15 @@ fn coerce(name: &str, kind: AttrKind, raw: &[u8]) -> Option<AttrValue> {
     }
 }
 
+/// The PKCS#11 3.2 post-quantum attributes of CKA_CATALOG (pqc.md §4).
+fn is_pq_attr(name: &str) -> bool {
+    name.starts_with("CKA_HSS_")
+        || matches!(
+            name,
+            "CKA_PARAMETER_SET" | "CKA_ENCAPSULATE" | "CKA_DECAPSULATE"
+        )
+}
+
 impl Pkcs11Provider {
     /// c2 `_read_one_attr`: one-attribute read; any non-recoverable failure reads as None
     /// (the token refuses it), a recoverable one propagates so `op` can recover.
@@ -207,6 +216,30 @@ impl Pkcs11Provider {
                                 entry.kind,
                                 AttrValue::Symbol(key_type),
                             ));
+                        }
+                    }
+                    name if is_pq_attr(name) => {
+                        // PKCS#11 3.2 attributes: asked of post-quantum keys only, so
+                        // older tokens never see the types; an empty value is no row
+                        if !key.algorithm.is_post_quantum() {
+                            continue;
+                        }
+                        let raw = self
+                            .read_one_attr(handle, entry.code)?
+                            .filter(|raw| !raw.is_empty());
+                        let Some(raw) = raw else {
+                            continue;
+                        };
+                        let symbol = (name == "CKA_PARAMETER_SET")
+                            .then(|| ckk(key.algorithm))
+                            .flatten()
+                            .and_then(|ckk| crate::catalog::ckp_name(ckk, pykcs11_num(&raw)));
+                        let value = match symbol {
+                            Some(symbol) => Some(AttrValue::Symbol(symbol.to_string())),
+                            None => coerce(name, entry.kind, &raw),
+                        };
+                        if let Some(value) = value {
+                            attrs.push(TemplateAttr::new(name, entry.kind, value));
                         }
                     }
                     _ => {

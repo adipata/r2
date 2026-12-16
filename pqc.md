@@ -1,6 +1,6 @@
 # r2 — plan for post-quantum algorithms (ML-KEM, ML-DSA, SLH-DSA, HSS, XMSS)
 
-Status: **plan only, nothing built** · Date: 2026-12-05 · Base: `main` at f0c66fe (v0.2.5)
+Status: **plan accepted 2026-12-07 (all questions answered by 2026-12-08); PR 1 and PR 2 built** · Date: 2026-12-05 · Base: `main` at f0c66fe (v0.2.5)
 · Supersedes the 2026-11-17 Doc "r2 PQC integration plan" (Luna-focused, 17 questions),
 whose findings are carried over here.
 
@@ -17,7 +17,10 @@ This plan adds the five PKCS#11 3.2 post-quantum families to r2, on both provide
 The requirement that shapes the plan: **the memory provider supports all five**, not only
 the PKCS#11 provider. Section 5 picks the Rust crates for that.
 
-Nothing here is decided until Adrian answers §10. Every recommendation is marked as one.
+Adrian accepted the recommendations of §10 on 2026-12-07. Q9 and Q19 waited on his checks
+of the real Luna and were answered on 2026-12-08: the `CA_*` ML-KEM fallback is required,
+and the Luna has no SLH-DSA or XMSS. Where the text below says "recommendation", read it
+as decided.
 
 ---
 
@@ -193,12 +196,29 @@ Caveats, still true at 0.12.1:
 
 | Token | ML-KEM | ML-DSA | SLH-DSA | HSS | XMSS | Notes |
 |---|---|---|---|---|---|---|
-| Thales Luna 7, fw 7.9+ (Adrian's) | yes, via proprietary `CA_EncapsulateKey`/`CA_DecapsulateKey` | yes, plus `CKM_EXTMU_ML_DSA`; always hedged; refuses `C_VerifySignature*`; private keys cannot be created, wrapped or unwrapped | not documented | yes (fw 7.8.9+): SHA-256 n32/n24, H5–H20, W1–W8, 1–8 levels, total height ≤ 64, no SHAKE | not documented | fw 7.10.0 (Nov 2026) only speeds up ML-DSA. Latest client 10.9.5. |
+| Thales Luna 7, fw 7.9+ (Adrian's) | yes, via proprietary `CA_EncapsulateKey`/`CA_DecapsulateKey` | yes, plus `CKM_EXTMU_ML_DSA`; always hedged; refuses `C_VerifySignature*`; private keys cannot be created, wrapped or unwrapped | **no** (not listed, checked 2026-12-08) | yes (fw 7.8.9+): SHA-256 n32/n24, H5–H20, W1–W8, 1–8 levels, total height ≤ 64, no SHAKE | **no** (not listed, checked 2026-12-08) | fw 7.10.0 (Nov 2026) only speeds up ML-DSA. Latest client 10.9.5. |
 | SoftHSM 2.6.1 / 2.7.0 (CI today) | no | no | no | no | no | |
 | SoftHSMv2 `main` (unreleased) | yes | yes | yes (merged Nov 2026) | no | no | needs OpenSSL 3.5+ and `--enable-mldsa`/`--enable-mlkem` style flags |
 | kryoptic (OpenSSL 3.5 soft token, 3.2) | yes | yes | yes | check | check | second fixture option |
 
-Open: which mechanisms Adrian's partition lists for SLH-DSA and XMSS (§10, Q19).
+Adrian's partition (`lunacm partition showmechanism`, 2026-12-08) lists `CKM_ML_KEM_KEY_PAIR_GEN`,
+`CKM_ML_KEM`, `CKM_ML_DSA_KEY_PAIR_GEN`, `CKM_ML_DSA`, `CKM_HASH_ML_DSA`, all ten
+`CKM_HASH_ML_DSA_<hash>`, `CKM_EXTMU_ML_DSA`, `CKM_HSS_KEY_PAIR_GEN` and `CKM_HSS`. It lists
+no SLH-DSA and no XMSS/XMSS^MT mechanism (Q19, answered).
+
+Luna client 10.9.5 (`cryptoki.dll` 10.9.5.160, 64-bit; export table and strings read by Adrian,
+2026-12-08, not called at runtime) is PKCS#11 3.0 plus Thales extensions, not 3.2:
+
+- It exports `C_GetFunctionList` and `CA_GetFunctionList` (both report version 2.20) and no
+  `C_GetInterface`/`C_GetInterfaceList`.
+- `C_EncapsulateKey` and `C_DecapsulateKey` are absent, as exports and as strings. ML-KEM is
+  reachable only through `CA_EncapsulateKey`/`CA_DecapsulateKey` (Q9, answered).
+- Of the 3.x additions only the 3.0 ones are exported (`C_LoginUser`, `C_SessionCancel`, the
+  message functions). No `C_VerifySignature*`, `C_WrapKeyAuthenticated`,
+  `C_GetSessionValidationFlags` or `C_AsyncComplete`.
+
+Consequence: on the Luna, cryptoki falls back to the 2.x function list, the standard
+encapsulation path returns "function not supported", and r2 uses the `CA_*` fallback.
 
 ---
 
@@ -240,7 +260,7 @@ Open: which mechanisms Adrian's partition lists for SLH-DSA and XMSS (§10, Q19)
 - Every crate is checked against NIST ACVP vectors in r2's own tests (§8), not only the
   crate's.
 
-Adrian decides this in Q15–Q16.
+Accepted by Adrian (Q15–Q16).
 
 ### 5.4 Formats in memory
 
@@ -346,7 +366,7 @@ encap <public-key> [--label l] [--template path] [--out file]
 decap <private-key> <ciphertext> [--label l] [--template path]
 ```
 
-- `encap` creates the shared secret as a key object on the same provider (default per Q9,
+- `encap` creates the shared secret as a key object on the same provider (default per Q8,
   editable in the template editor like `unwrap`) and prints or writes the ciphertext.
   `decap` recreates the same key. The new key works straight away with the AES operations,
   `wrap` and `kek`.
@@ -354,7 +374,7 @@ decap <private-key> <ciphertext> [--label l] [--template path]
   implementations (spec §4.5 change).
 - PKCS#11: standard `C_EncapsulateKey`/`C_DecapsulateKey` through cryptoki first; on Luna,
   fall back to `CA_EncapsulateKey`/`CA_DecapsulateKey` when the standard functions are
-  missing (Q10). The fallback is a new audited unsafe site in `r2-pkcs11` (spec §4.1.3).
+  missing (Q9: required for client 10.9.5, §4). The fallback is a new audited unsafe site in `r2-pkcs11` (spec §4.1.3).
 - Memory: `ml-kem` `encapsulate`/`decapsulate`; the 32-byte secret becomes a memory secret
   key (`Zeroizing`).
 - An optional `--raw` on memory `encap` to print the shared secret (diagnostics) is **not**
@@ -449,16 +469,31 @@ keys on the Luna readable.
 
 The stateful guard rails (§6.6) land in PR 5 and are reused by PR 6.
 
+**Status.** PR 1 is implemented (2026-12-08; behaviour in spec §5.21, deviation D38). It
+covers PKCS#11 only: the memory provider gets each algorithm with its own PR.
+
+PR 2 (ML-DSA) is implemented (2026-12-08; spec §5.22, deviation D39), on both providers.
+Beyond the row above it also imports ML-DSA private keys into PKCS#11 tokens (a seed-only
+PKCS#8 is expanded first, which is why `r2-core` also uses the `ml-dsa` crate) and exports
+private keys a token reveals. The SoftHSM `main` CI job of Q17 exists (`softhsm-pqc`) and
+runs the ML-DSA tests only. Left for later: password-protected PKCS#8 of ML-DSA keys,
+`copy` / wrap / `export --kek` of ML-DSA keys, and ML-DSA in CSRs and certificates (PR 7).
+`hash-ml-dsa` and `ml-dsa-extmu` on PKCS#11 are untested on a real token: SoftHSM `main`
+implements `CKM_ML_DSA` only, so they wait for a try on the Luna.
+
+PRs 3 to 7 are not started.
+
 ---
 
-## 10. Open questions
+## 10. Decisions and open questions
 
-Answer by number; "OK" accepts the recommendation. Questions from the 2026-11-17 plan are
+**Decided 2026-12-07:** Adrian accepted the recommendation for every question except Q9
+and Q19. Both were answered on 2026-12-08 from his checks of the Luna (see their rows). No question is open. Questions from the 2026-11-17 plan are
 marked (was Qn). Its Q1 (scope), Q11 (Luna HSS types, now from the Luna guide), Q15
 (memory provider, now required for all five) and Q17 (wait for PR #11, merged) are settled
 and dropped.
 
-| # | Question | Recommendation |
+| # | Question | Decision (the accepted recommendation) |
 |---|---|---|
 | 1 | Phase order: recognise → ML-DSA → ML-KEM → SLH-DSA → HSS → XMSS → certificates? | Yes. ML-DSA and ML-KEM first because your Luna has them. |
 | 2 | Each phase on both providers in one PR, or memory first for everything, then PKCS#11? | Both in one PR: memory is the CI-tested reference for the PKCS#11 path. |
@@ -468,7 +503,7 @@ and dropped.
 | 6 | External μ: accept a ready μ, the message (r2 computes μ), or both; built in rather than a custom mechanism (was Q6, Q7)? | Both inputs. Built in, advertised only when the token lists 0x80000175; memory always. |
 | 7 | ML-KEM: dedicated `encap`/`decap` commands (was Q8)? | Yes. Encapsulation creates a key, like `unwrap`/`derive`. |
 | 8 | Default type of the encapsulated key (was Q9)? | AES-256, not extractable, editable in the template editor; generic secret allowed. |
-| 9 | Luna ML-KEM: add the `CA_EncapsulateKey`/`CA_DecapsulateKey` fallback, a new unsafe site (was Q10)? | Yes, loaded by symbol only when the standard functions are missing. Could you check whether client 10.9.5 hands out a 3.2 interface through `C_GetInterface`? Then the fallback may be unnecessary. |
+| 9 | Luna ML-KEM: add the `CA_EncapsulateKey`/`CA_DecapsulateKey` fallback, a new unsafe site (was Q10)? | **Answered 2026-12-08: yes, the fallback is required.** Luna client 10.9.5 exports no `C_GetInterface`, `C_EncapsulateKey` or `C_DecapsulateKey` (§4), so ML-KEM on the Luna is reachable only through `CA_EncapsulateKey`/`CA_DecapsulateKey`. Loaded by symbol, used only when the standard functions are missing. |
 | 10 | Refuse copy, transfer, export and wrap of HSS/XMSS private keys on every provider, with no override (was Q12)? | Yes. Copying state is the one way an operator can break these schemes. |
 | 11 | Memory HSS/XMSS keys die at exit. Allow them anyway (testing, cross-checks), and cap the tree size at generation (e.g. total height ≤ 20)? | Allow, with a one-line notice at generation that the key is session-only; cap total height at 20 in memory, no cap on PKCS#11. |
 | 12 | Print signatures left after every HSS/XMSS signature (was Q13)? | Yes, one line, also in `key info`; warn below 1% of the total or under 100. |
@@ -478,7 +513,7 @@ and dropped.
 | 16 | Stateful crates: `hbs-lms` (2024 alpha, full HSS) and `pq-xmss` (new, unaudited), or wait / write HSS over RustCrypto `lms-signature`? | Use `hbs-lms` and `pq-xmss`, pinned, with r2's own vector tests. Memory stateful keys are session-only, so the exposure is small. |
 | 17 | Real PQC token in CI: build SoftHSMv2 `main` at a pinned commit, add kryoptic, or neither until a SoftHSM release? | SoftHSM `main` pinned, in a separate CI job, from PR 2 on. |
 | 18 | Restrict generation to SP 800-208-approved HBS sets (XMSS SHA2-256/192 and SHAKE256, no RFC 8391 SHA-512/SHAKE128 sets)? | Yes for generate; verify accepts every RFC set. |
-| 19 | Does your Luna list SLH-DSA or XMSS mechanisms? Please send `partition showmechanism` output (or the `mechanisms` command output from r2) | Without it, the PKCS#11 paths for SLH-DSA and XMSS are built to the 3.2 spec and tested only on SoftHSM (SLH-DSA) and FakeBackend (XMSS). |
+| 19 | Does your Luna list SLH-DSA or XMSS mechanisms? | **Answered 2026-12-08: no.** The partition lists ML-KEM, ML-DSA (pure, all hash variants, ExtMu) and HSS only (§4). So the PKCS#11 paths for SLH-DSA and XMSS are built to the 3.2 spec and tested only on SoftHSM (SLH-DSA) and FakeBackend (XMSS); on the Luna they simply are not advertised. |
 | 20 | Should `keys` show the parameter set in the existing size/curve column (`ML-DSA-65`, `ML-KEM-768`, `SLH-DSA-SHA2-128s`, `HSS L2 H10/W8`, `XMSS-SHA2_10_256`) (was Q3)? | Yes, no new column. |
 
 ---

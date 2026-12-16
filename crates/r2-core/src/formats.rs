@@ -38,6 +38,21 @@ pub fn private_key_bytes(
     encoding: Encoding,
     password: Option<&SecretString>,
 ) -> Result<Zeroizing<Vec<u8>>> {
+    if let Some(key) = crate::pqc::parse_private_pkcs8(pkcs8_der)? {
+        // a post-quantum key never goes through OpenSSL (pqc.rs): the PKCS#8 itself,
+        // PEM-wrapped on request. Password encryption of these keys is not built yet.
+        if password.is_some() {
+            return Err(ConsoleError::unsupported(format!(
+                "password-protected export of {} private keys is not supported yet",
+                key.param_set.algorithm().as_str()
+            ))
+            .with_hint("export without --password"));
+        }
+        return Ok(match encoding {
+            Encoding::Der => Zeroizing::new(pkcs8_der.to_vec()),
+            Encoding::Pem => Zeroizing::new(crate::x509build::pem_encode(pkcs8_der, "PRIVATE KEY")),
+        });
+    }
     let key = load_private_der(pkcs8_der).map_err(|err| {
         let detail = match err {
             PrivateLoadError::Encrypted => {
@@ -96,6 +111,10 @@ pub fn public_key_bytes(spki_der: &[u8], encoding: Encoding) -> Result<Vec<u8>> 
             "exported public key is not valid DER SubjectPublicKeyInfo: {detail}"
         ))
     };
+    if crate::pqc::parse_public_spki(spki_der).is_some() {
+        // a post-quantum key never goes through OpenSSL (pqc.rs): the DER, PEM-wrapped
+        return Ok(crate::x509build::pem_encode(spki_der, "PUBLIC KEY"));
+    }
     let key = load_public_der(spki_der).map_err(|detail| invalid(&detail))?;
     key.public_key_to_pem()
         .map_err(|err| invalid(&ossl_detail(&err)))
@@ -116,6 +135,9 @@ pub fn certificate_bytes(cert_der: &[u8], encoding: Encoding) -> Result<Vec<u8>>
 /// key: {detail}".
 pub fn cert_spki(cert_der: &[u8]) -> Result<Vec<u8>> {
     let cert = x509info::load_certificate(cert_der).map_err(|d| invalid_exported_cert(&d))?;
+    if crate::pqc::parse_public_spki(cert.spki).is_some() {
+        return Ok(cert.spki.to_vec());
+    }
     let key = x509info::cert_public_key(cert.spki, "certificate")?;
     key.public_key_to_der().map_err(|err| {
         ConsoleError::key_parse(format!(
@@ -126,6 +148,9 @@ pub fn cert_spki(cert_der: &[u8]) -> Result<Vec<u8>> {
 }
 /// SPKI derived in software from an unencrypted PKCS#8 (errors as private_key_bytes).
 pub fn pkcs8_public_spki(pkcs8_der: &[u8]) -> Result<Vec<u8>> {
+    if let Some(key) = crate::pqc::parse_private_pkcs8(pkcs8_der)? {
+        return crate::pqc::ml_dsa_private_public_spki(&key);
+    }
     let key = load_private_der(pkcs8_der).map_err(|err| {
         let detail = match err {
             PrivateLoadError::Encrypted => {

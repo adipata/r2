@@ -8,6 +8,7 @@ use openssl::pkey::{Id, PKey};
 use r2_core::error::{ConsoleError, ErrorKind, Result};
 use r2_core::keys::{Curve, KeyAlgorithm, KeyClass, KeyInfo, KeyRef};
 use r2_core::params::{ParamValue, Params, param_int, param_str};
+use r2_core::pqc;
 use r2_core::template::AttrValue;
 use r2_provider::*;
 use zeroize::Zeroizing;
@@ -21,6 +22,26 @@ use crate::mechanisms::{self as mechs, oaep_decode, reason, software_oaep_encryp
 
 fn w(code: sys::CK_ULONG) -> u64 {
     crate::ulong_to_u64(code)
+}
+
+/// An ML-DSA key signs and verifies with the ML-DSA mechanisms only (a custom vendor
+/// mechanism is the operator's call): anything else is refused here instead of drawing a
+/// CKR_KEY_TYPE_INCONSISTENT from the token.
+fn ml_dsa_key_needs_ml_dsa_mechanism(key: &KeyInfo, mech: &MechanismInvocation) -> Result<()> {
+    let name = mech.mechanism.as_str();
+    if key.algorithm != KeyAlgorithm::MlDsa
+        || mech.raw_ckm.is_some()
+        || matches!(
+            name,
+            mechanism::ML_DSA | mechanism::HASH_ML_DSA | mechanism::ML_DSA_EXTMU
+        )
+    {
+        return Ok(());
+    }
+    Err(ConsoleError::unsupported(format!(
+        "mechanism {name} cannot be used with an ml-dsa key"
+    ))
+    .with_hint("ML-DSA keys sign with ml-dsa, hash-ml-dsa or ml-dsa-extmu"))
 }
 
 /// The CKR codes that trigger the software-OAEP fallback (c2 `_OAEP_PARAM_REJECTED`).
@@ -415,6 +436,7 @@ impl Pkcs11Provider {
         self.check_advertised(&mech.mechanism)?;
         reject_certificate(key, "sign")?;
         reject_non_key(key, "sign")?;
+        ml_dsa_key_needs_ml_dsa_mechanism(key, mech)?;
         self.op(&format!("sign with {}", mech.mechanism), || {
             let handle = self.find_handle(key)?;
             self.do_sign(handle, key, mech, data)
@@ -430,6 +452,7 @@ impl Pkcs11Provider {
     ) -> Result<bool> {
         self.check_advertised(&mech.mechanism)?;
         reject_non_key(key, "verify")?;
+        ml_dsa_key_needs_ml_dsa_mechanism(key, mech)?;
         self.op(&format!("verify with {}", mech.mechanism), || {
             self.with_public_use_handle(key, |h| self.do_verify(h, key, mech, data, signature))
         })
@@ -549,10 +572,151 @@ impl Pkcs11Provider {
                 let spec = mechs::eddsa(ckm, key.curve == Some(Curve::Ed448));
                 Ok(backend.sign(&spec, handle, data)?)
             }
+            mechanism::ML_DSA | mechanism::HASH_ML_DSA | mechanism::ML_DSA_EXTMU => {
+                let hedge = pqc::hedge_param(params)?;
+                let (spec, payload) = self.ml_dsa_setup(handle, key, mech, data, hedge)?;
+                Ok(backend.sign(&spec, handle, &payload)?)
+            }
             _ => Err(
                 ConsoleError::unsupported(format!("mechanism {name} cannot sign/verify")).into(),
             ),
         }
+    }
+
+    /// (mechanism, payload) of an ML-DSA sign or verify (spec §5.22). `handle` is the
+    /// operative object: the private key when signing, the public key when verifying.
+    ///
+    /// - ML-DSA: CKM_ML_DSA over the message.
+    /// - HASH-ML-DSA: the combined CKM_HASH_ML_DSA_<hash> over the message when the token
+    ///   lists it, else CKM_HASH_ML_DSA over a digest computed here.
+    /// - ML-DSA-EXTMU: the vendor CKM over μ: the payload itself (`input=mu`), or computed
+    ///   here from the message, the context and the token's public key.
+    ///
+    /// The parameter is NULL for the default (hedge preferred, no context), which every
+    /// token accepts; otherwise CK_SIGN_ADDITIONAL_CONTEXT.
+    fn ml_dsa_setup(
+        &self,
+        handle: u64,
+        key: &KeyInfo,
+        mech: &MechanismInvocation,
+        data: &[u8],
+        hedge: pqc::Hedge,
+    ) -> OResult<(MechSpec, Vec<u8>)> {
+        let params = &mech.params;
+        let name = mech.mechanism.as_str();
+        if key.algorithm != KeyAlgorithm::MlDsa {
+            return Err(ConsoleError::unsupported(format!(
+                "{name} requires an ML-DSA key (got {} {})",
+                key.algorithm.as_str(),
+                key.key_class.as_str()
+            ))
+            .into());
+        }
+        let context = pqc::context_param(params)?;
+        let with_context = |ckm: u64, context: &[u8]| {
+            if hedge == pqc::Hedge::Preferred && context.is_empty() {
+                MechSpec::Plain { ckm }
+            } else {
+                MechSpec::SignContext {
+                    ckm,
+                    hedge: hedge.ckh(),
+                    context: context.to_vec(),
+                }
+            }
+        };
+        match name {
+            mechanism::ML_DSA => {
+                let ckm = self.require_code("CKM_ML_DSA", name)?;
+                Ok((with_context(ckm, context), data.to_vec()))
+            }
+            mechanism::HASH_ML_DSA => {
+                let hash = pqc::prehash_param(params)?;
+                let codes = self.mech_codes();
+                let combined = crate::capability::HASH_ML_DSA_CKMS
+                    .iter()
+                    .find(|(hash_name, _)| *hash_name == hash)
+                    .map(|(_, code)| *code);
+                if let Some(code) = combined.filter(|code| codes.contains(code)) {
+                    return Ok((with_context(code, context), data.to_vec()));
+                }
+                let lacking = || {
+                    ConsoleError::unsupported(format!(
+                        "token lacks HashML-DSA with {hash} for {name}"
+                    ))
+                };
+                if !self.has_ckm("CKM_HASH_ML_DSA") {
+                    return Err(lacking().into());
+                }
+                // the generic mechanism names the hash by its CKM; the SHAKEs have none
+                let hash_ckm = mechs::prehash_ckm(&hash).ok_or_else(lacking)?;
+                let spec = MechSpec::HashSignContext {
+                    ckm: w(sys::CKM_HASH_ML_DSA),
+                    hedge: hedge.ckh(),
+                    context: context.to_vec(),
+                    hash_ckm,
+                };
+                Ok((spec, pqc::prehash(&hash, data)?))
+            }
+            _ => {
+                let ckm = crate::capability::CKM_EXTMU_ML_DSA;
+                if !self.mech_codes().contains(&ckm) {
+                    return Err(ConsoleError::unsupported(format!(
+                        "token lacks CKM_EXTMU_ML_DSA for {name}"
+                    ))
+                    .into());
+                }
+                let mu = if pqc::extmu_input_is_mu(params)? {
+                    pqc::external_mu(params, data)?
+                } else {
+                    let public = self.ml_dsa_public_raw(handle, key)?;
+                    pqc::ml_dsa_mu(&public, context, data)?
+                };
+                // the context is inside mu: only the hedge is left to pass on
+                Ok((with_context(ckm, &[]), mu.to_vec()))
+            }
+        }
+    }
+
+    /// The raw public key that goes with `handle`: its own CKA_VALUE when it is a public
+    /// key, else the CKA_VALUE of the ML-DSA public key with the same CKA_ID.
+    fn ml_dsa_public_raw(&self, handle: u64, key: &KeyInfo) -> OResult<Vec<u8>> {
+        let backend = self.backend();
+        let value_of = |object: u64| -> OResult<Option<Vec<u8>>> {
+            Ok(backend
+                .get_attr(object, cka::VALUE)?
+                .filter(|value| !value.is_empty())
+                .map(|value| value.to_vec()))
+        };
+        let missing = || {
+            ConsoleError::unsupported(format!(
+                "cannot compute mu: no public key of '{}' on the token",
+                key.key_ref.display()
+            ))
+            .with_hint("compute mu outside and sign it with input=mu")
+        };
+        if key.key_class != KeyClass::Private {
+            return Ok(value_of(handle)?.ok_or_else(missing)?);
+        }
+        let Some(id) = &key.key_ref.key_id else {
+            return Err(missing().into());
+        };
+        let template: Vec<RawAttr> = vec![
+            (
+                cka::CLASS,
+                Zeroizing::new(ulong_bytes(cko(KeyClass::Public))?),
+            ),
+            (
+                cka::KEY_TYPE,
+                Zeroizing::new(ulong_bytes(w(sys::CKK_ML_DSA))?),
+            ),
+            (cka::ID, Zeroizing::new(id.clone())),
+        ];
+        for object in backend.find_objects(&template)? {
+            if let Some(value) = value_of(object)? {
+                return Ok(value);
+            }
+        }
+        Err(missing().into())
     }
 
     /// The code of a CKM name when the logged-in token lists it (c2 `_has_ckm` + `code`).
@@ -689,6 +853,11 @@ impl Pkcs11Provider {
                 let spec = mechs::eddsa(ckm, key.curve == Some(Curve::Ed448));
                 Ok(backend.verify(&spec, handle, data, signature)?)
             }
+            mechanism::ML_DSA | mechanism::HASH_ML_DSA | mechanism::ML_DSA_EXTMU => {
+                let (spec, payload) =
+                    self.ml_dsa_setup(handle, key, mech, data, pqc::Hedge::Preferred)?;
+                Ok(backend.verify(&spec, handle, &payload, signature)?)
+            }
             _ => Err(ConsoleError::unsupported(format!("mechanism {name} cannot verify")).into()),
         }
     }
@@ -785,6 +954,7 @@ impl Pkcs11Provider {
                 exportable: raw.is_some(),
                 attributes,
                 handle: Some(derived),
+                param_set: None,
             };
             tracing::info!(
                 target: "r2::pkcs11",

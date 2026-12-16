@@ -21,6 +21,7 @@ openssl = { workspace = true }
 der = { workspace = true }
 spki = { workspace = true }
 x509-cert = { workspace = true }
+ml-dsa = { workspace = true }
 const-oid = { workspace = true }
 secrecy = { workspace = true }
 zeroize = { workspace = true }

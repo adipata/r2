@@ -502,7 +502,7 @@ fn test_generate_unknown_type() {
     assert!(
         err.hint
             .unwrap()
-            .starts_with("valid types: aes, rsa, ec, generic — usage: generate <provider>")
+            .starts_with("valid types: aes, rsa, ec, generic, ml-dsa — usage: generate <provider>")
     );
 }
 

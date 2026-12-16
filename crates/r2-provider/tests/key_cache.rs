@@ -19,6 +19,7 @@ fn info(label: &str, class: KeyClass, handle: u64) -> KeyInfo {
         exportable: false,
         attributes: BTreeMap::new(),
         handle: Some(handle),
+        param_set: None,
     }
 }
 

@@ -3,6 +3,7 @@
 pub mod builtin_aes;
 pub mod builtin_ec;
 pub mod builtin_generic;
+pub mod builtin_pq;
 pub mod builtin_rsa;
 pub mod custom;
 pub mod model;

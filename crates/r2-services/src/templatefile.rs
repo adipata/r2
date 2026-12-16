@@ -71,7 +71,7 @@ const IDENTITY_ATTRS: [&str; 2] = ["CKA_LABEL", "CKA_ID"];
 /// Rows the create flow supplies (locked): file entries for them are dropped by `build_seed`.
 const FLOW_ATTRS: [&str; 2] = ["CKA_CLASS", "CKA_KEY_TYPE"];
 /// §4.8 symbolic ULONG values.
-const SYMBOL_PREFIXES: [&str; 4] = ["CKO_", "CKK_", "CKC_", "CKM_"];
+const SYMBOL_PREFIXES: [&str; 5] = ["CKO_", "CKK_", "CKC_", "CKM_", "CKP_"];
 
 /// Write `template` as one class-keyed YAML section via `yaml::dump` + `keyexport::write_output`.
 pub fn dump_template_file(

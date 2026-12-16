@@ -17,8 +17,9 @@ use crate::ckr::rv;
 )]
 pub(crate) const ULONG_SIZE: usize = std::mem::size_of::<cryptoki_sys::CK_ULONG>();
 
-/// The symbolic-constant prefixes a ULONG value may carry (c2 `_SYMBOL_PREFIXES`).
-const SYMBOL_PREFIXES: [&str; 4] = ["CKO_", "CKK_", "CKC_", "CKM_"];
+/// The symbolic-constant prefixes a ULONG value may carry (c2 `_SYMBOL_PREFIXES`, plus the
+/// PKCS#11 3.2 parameter sets).
+const SYMBOL_PREFIXES: [&str; 5] = ["CKO_", "CKK_", "CKC_", "CKM_", "CKP_"];
 
 pub(crate) fn is_symbol(text: &str) -> bool {
     SYMBOL_PREFIXES.iter().any(|p| text.starts_with(p))
