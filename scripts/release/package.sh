@@ -6,6 +6,8 @@
 # Writes <out-dir>/r2-<version>-<target>.tar.gz (Linux, macOS; keeps the executable bit)
 # or <out-dir>/r2-<version>-<target>.zip (Windows), holding one directory
 # r2-<version>-<target>/ with the binary and LICENSE (GPL-3.0). Prints the archive path.
+# <target> only names the archive: the extra glibc 2.17 Linux build is packaged as
+# `x86_64-unknown-linux-gnu.2.17`.
 set -euo pipefail
 
 binary="${1:?usage: scripts/release/package.sh <binary> <target> <version> <out-dir>}"
