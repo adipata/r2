@@ -17,7 +17,11 @@ pub const ECDH: &str = "ECDH";
 pub const AES_KEY_WRAP: &str = "AES-KEY-WRAP";
 pub const AES_KEY_WRAP_PAD: &str = "AES-KEY-WRAP-PAD";
 pub const RSA_AES_KEY_WRAP: &str = "RSA-AES-KEY-WRAP";
-pub const CANONICAL_MECHANISMS: [&str; 17] = [
+/// AES Key Wrap with Padding over arbitrary data (RFC 5649 / SP 800-38F KWP), the
+/// `encrypt`/`decrypt` mode `kwp` (spec §5.8). Distinct from AES_KEY_WRAP_PAD, the
+/// key-transport route with its two wire dialects (§5.5).
+pub const AES_KWP: &str = "AES-KWP";
+pub const CANONICAL_MECHANISMS: [&str; 18] = [
     AES_ECB,
     AES_CBC,
     AES_CTR,
@@ -35,4 +39,5 @@ pub const CANONICAL_MECHANISMS: [&str; 17] = [
     AES_KEY_WRAP,
     AES_KEY_WRAP_PAD,
     RSA_AES_KEY_WRAP,
+    AES_KWP,
 ];

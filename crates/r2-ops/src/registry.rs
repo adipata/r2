@@ -150,11 +150,13 @@ pub fn suggest_hint(wanted: &str, known: &[&str]) -> String {
 
 /// Applies builtin_aes, builtin_rsa, builtin_ec, builtin_generic (in this order); each of
 /// those modules exports `pub fn register_builtin(reg: &mut OperationRegistry) -> Result<()>`.
+/// Then `builtin_aes::register_kwp` (rows 34–35, §11 D38).
 pub fn register_builtins(reg: &mut OperationRegistry) -> Result<()> {
     crate::builtin_aes::register_builtin(reg)?;
     crate::builtin_rsa::register_builtin(reg)?;
     crate::builtin_ec::register_builtin(reg)?;
-    crate::builtin_generic::register_builtin(reg)
+    crate::builtin_generic::register_builtin(reg)?;
+    crate::builtin_aes::register_kwp(reg)
 }
 
 /// The bootstrap sequence: register_builtins then load_custom(custom). Used by r2-cli and

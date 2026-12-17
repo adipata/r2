@@ -850,6 +850,14 @@ fn every_advertised_mechanism_round_trips() {
         );
         covered.insert(mechanism.mechanism.clone());
     }
+    // AES-KWP over data (r2 addition, §5.8)
+    let kwp = mech("AES-KWP", &[]);
+    let blob = provider.encrypt(&aes, &kwp, b"kwp payload").unwrap();
+    assert_eq!(
+        provider.decrypt(&aes, &kwp, &blob).unwrap().as_slice(),
+        b"kwp payload"
+    );
+    covered.insert("AES-KWP".to_owned());
     let advertised: std::collections::BTreeSet<String> = CANONICAL_MECHANISMS
         .iter()
         .map(|m| (*m).to_owned())

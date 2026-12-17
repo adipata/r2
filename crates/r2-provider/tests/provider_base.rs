@@ -476,7 +476,8 @@ fn test_default_mechanisms_are_the_canonical_list() {
         .collect();
     assert_eq!(provider.mechanisms(), expected);
     assert!(provider.mechanisms().contains("RSA-AES-KEY-WRAP"));
-    assert_eq!(expected.len(), 17);
+    assert!(provider.mechanisms().contains("AES-KWP"));
+    assert_eq!(expected.len(), 18);
 }
 
 #[test]

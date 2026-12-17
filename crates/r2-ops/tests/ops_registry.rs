@@ -21,7 +21,7 @@ use r2_provider::Provider;
 use r2_provider::mechanism::CANONICAL_MECHANISMS;
 use r2_testkit::FakeProvider;
 
-const EXPECTED_BUILTIN_IDS: [&str; 33] = [
+const EXPECTED_BUILTIN_IDS: [&str; 35] = [
     // AES encrypt/decrypt mirrors
     "aes.encrypt.ecb",
     "aes.decrypt.ecb",
@@ -61,6 +61,9 @@ const EXPECTED_BUILTIN_IDS: [&str; 33] = [
     // generic-secret sign/verify mirror (HMAC)
     "generic.sign.hmac",
     "generic.verify.hmac",
+    // AES-KWP over data (r2 addition, registered last)
+    "aes.encrypt.kwp",
+    "aes.decrypt.kwp",
 ];
 
 fn key(algorithm: KeyAlgorithm, key_class: KeyClass, curve: Option<Curve>) -> KeyInfo {
@@ -202,13 +205,13 @@ fn test_full_builtin_id_set() {
         }
     }
     assert_eq!(reachable, names(&EXPECTED_BUILTIN_IDS));
-    assert_eq!(EXPECTED_BUILTIN_IDS.len(), 33);
+    assert_eq!(EXPECTED_BUILTIN_IDS.len(), 35);
     // the rows are registered in §4.6.6 table order
     let order = EXPECTED_BUILTIN_IDS;
     let aes_secret = key(KeyAlgorithm::Aes, KeyClass::Secret, None);
     assert_eq!(
         ids(&reg.available_for(Verb::Encrypt, &aes_secret, &provider)),
-        [order[0], order[2], order[4], order[6]]
+        [order[0], order[2], order[4], order[6], order[33]]
     );
 }
 
@@ -460,7 +463,7 @@ fn test_typo_gets_difflib_suggestion() {
     let err = reg.resolve_cli(Verb::Encrypt, &aes, "zzz").unwrap_err();
     assert_eq!(
         err.hint.as_deref(),
-        Some("valid choices: cbc, ctr, ecb, gcm")
+        Some("valid choices: cbc, ctr, ecb, gcm, kwp")
     );
 }
 
@@ -512,7 +515,8 @@ fn test_filters_by_verb_algorithm_and_class() {
             "aes.encrypt.ecb",
             "aes.encrypt.cbc",
             "aes.encrypt.gcm",
-            "aes.encrypt.ctr"
+            "aes.encrypt.ctr",
+            "aes.encrypt.kwp"
         ])
     );
     assert_eq!(

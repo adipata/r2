@@ -623,6 +623,43 @@ pub(crate) fn kwp_unwrap(
     evp_wrap(cipher, kek, wrapped, false).map_err(|_| KwError::Invalid(String::new()))
 }
 
+/// Texts of the `kwp` mode's input rules and integrity failure (§5.8), shared by wrap and
+/// unwrap; the PKCS#11 provider words them the same way.
+pub(crate) const KWP_INTEGRITY: &str =
+    "AES-KWP unwrap failed: integrity check failed (wrong key or altered data)";
+
+/// AES-KWP over arbitrary data (§5.8 `encrypt`/`decrypt … kwp`): strict RFC 5649, one
+/// OpenSSL update for the whole input, never the §5.5 RFC 3394+PKCS#7 dialect. An unwrap
+/// that fails its integrity check returns no plaintext.
+pub(crate) fn aes_kwp(key: &[u8], data: &[u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
+    if encrypt {
+        if data.is_empty() {
+            return Err(ConsoleError::crypto(
+                "AES-KWP wrap failed: the data to wrap must be at least 1 byte",
+            ));
+        }
+        return kwp_wrap(key, data)
+            .map(Zeroizing::new)
+            .map_err(|err| ConsoleError::crypto(format!("AES-KWP wrap failed: {}", err.text())));
+    }
+    if data.len() < 16 {
+        return Err(ConsoleError::crypto(format!(
+            "AES-KWP unwrap failed: the wrapped data must be at least 16 bytes, got {}",
+            data.len()
+        )));
+    }
+    if !data.len().is_multiple_of(8) {
+        return Err(ConsoleError::crypto(format!(
+            "AES-KWP unwrap failed: the wrapped data must be a multiple of 8 bytes, got {}",
+            data.len()
+        )));
+    }
+    kwp_unwrap(key, data).map_err(|err| match err {
+        KwError::Invalid(_) => ConsoleError::crypto(KWP_INTEGRITY),
+        KwError::Value(text) => ConsoleError::crypto(format!("AES-KWP unwrap failed: {text}")),
+    })
+}
+
 /// AES-KEY-WRAP-PAD blob → payload, accepting both wire dialects (§5.5, c2
 /// `_kw_pad_unwrap`): RFC 5649 KWP first; fallback RFC 3394 over a PKCS#7-padded payload
 /// (the PKCS#11 spec-letter dialect, e.g. Utimaco CryptoServer) with a strict padding check.

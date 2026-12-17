@@ -2519,9 +2519,14 @@ pub const ECDH: &str = "ECDH";
 pub const AES_KEY_WRAP: &str = "AES-KEY-WRAP";
 pub const AES_KEY_WRAP_PAD: &str = "AES-KEY-WRAP-PAD";
 pub const RSA_AES_KEY_WRAP: &str = "RSA-AES-KEY-WRAP";
-pub const CANONICAL_MECHANISMS: [&str; 17] = [
+/// AES Key Wrap with Padding over arbitrary data (RFC 5649 / SP 800-38F KWP): the
+/// `encrypt`/`decrypt` mode `kwp` (§5.8; r2 addition, §11 D38). Distinct from
+/// AES_KEY_WRAP_PAD, the key-transport route with its two wire dialects (§5.5).
+pub const AES_KWP: &str = "AES-KWP";
+pub const CANONICAL_MECHANISMS: [&str; 18] = [
     AES_ECB, AES_CBC, AES_CTR, AES_GCM, AES_CMAC, AES_GMAC, HMAC, RSA_OAEP, RSA_PKCS1,
     RSA_PSS, RSA_RAW, ECDSA, EDDSA, ECDH, AES_KEY_WRAP, AES_KEY_WRAP_PAD, RSA_AES_KEY_WRAP,
+    AES_KWP,
 ];
 ```
 
@@ -2650,7 +2655,8 @@ pub(crate) fn obj(handle: u64) -> BResult<ObjectHandle> { .. }
 
 R5a-internal (prose only, not materialized by R0, §4.1.1): `backend/raw.rs` holds
 `RawFns` — second `dlopen` of the module + its `CK_FUNCTION_LIST`, with at least
-`mechanism_list(slot) -> BResult<Vec<u64>>`, `token_info(slot) -> BResult<RawTokenInfo>`,
+`mechanism_list(slot) -> BResult<Vec<u64>>`, `mechanism_flags(slot, ckm) -> BResult<u64>`
+(C_GetMechanismInfo, the CKF_* flags; §11 D38), `token_info(slot) -> BResult<RawTokenInfo>`,
 `get_attr(session, object, type) ->
 BResult<Option<Zeroizing<Vec<u8>>>>` and the truncating `wrap(...) -> BResult<Vec<u8>>` and
 raw-parameter crypto calls — and the thread-local registry of `Rc<SharedModule { ctx:
@@ -2940,6 +2946,9 @@ pub(crate) trait Backend {
     fn token_info(&self, slot: u64) -> BResult<RawTokenInfo>;
     /// Unfiltered C_GetMechanismList (RawFns).
     fn mechanism_list(&self, slot: u64) -> BResult<Vec<u64>>;
+    /// C_GetMechanismInfo (RawFns): the CKF_* flags of `ckm` on the token in `slot`, i.e.
+    /// which functions (CKF_ENCRYPT, CKF_DECRYPT, CKF_WRAP, …) accept it (§5.8 AES-KWP).
+    fn mechanism_flags(&self, slot: u64, ckm: u64) -> BResult<u64>;
     /// CKF_SERIAL_SESSION|CKF_RW_SESSION; replaces (closes) the current session.
     fn open_session(&self, slot: u64) -> BResult<()>;
     fn close_session(&self) -> BResult<()>;
@@ -3259,6 +3268,8 @@ pub fn suggest_hint(wanted: &str, known: &[&str]) -> String { .. }
 
 /// Applies builtin_aes, builtin_rsa, builtin_ec, builtin_generic (in this order); each of
 /// those modules exports `pub fn register_builtin(reg: &mut OperationRegistry) -> Result<()>`.
+/// Then `builtin_aes::register_kwp(reg: &mut OperationRegistry) -> Result<()>` (rows
+/// 34–35, §11 D38: appended, so the rows of the c2 port keep their numbers and order).
 pub fn register_builtins(reg: &mut OperationRegistry) -> Result<()> { .. }
 
 /// The bootstrap sequence: register_builtins then load_custom(custom). Used by r2-cli and
@@ -3439,6 +3450,7 @@ pub(crate) fn fold_mechanisms(codes: &[u64], custom: &BTreeMap<u64, String>) -> 
 | AES-KEY-WRAP | CKM_AES_KEY_WRAP |
 | AES-KEY-WRAP-PAD | CKM_AES_KEY_WRAP_PAD, CKM_AES_KEY_WRAP_KWP (KWP preferred at invocation — unambiguously RFC 5649) |
 | RSA-AES-KEY-WRAP | never (Pkcs11Provider does not advertise it, §4.5.5) |
+| AES-KWP | not a fold of the list alone (r2 addition, §11 D38): advertised when a listed KWP mechanism has CKF_ENCRYPT or CKF_DECRYPT in its C_GetMechanismInfo flags — CKM_AES_KEY_WRAP_KWP, then, on a Thales Luna only, the vendor CKM_AES_KWP (0x80000171); never CKM_AES_KEY_WRAP_PAD (§5.8) |
 | custom id | the configured `ckm` |
 
 #### 4.6.6 Built-in operation table (frozen; registered by `register_builtins`)
@@ -3502,10 +3514,14 @@ PUB = {PUBLIC, CERTIFICATE}, PRIV∪PUBK = {PRIVATE, PUBLIC}.
 | 31 | ec.derive.x448 | derive | ec-montgomery | PRIV | ECDH | x448 | X448 key agreement | X448; curves={x448} |
 | 32 | generic.sign.hmac | sign | generic | S | HMAC | hmac | HMAC (SHA-1/224/256/384/512) over a generic secret | HMAC |
 | 33 | generic.verify.hmac | verify | generic | S | HMAC | hmac | HMAC verification | HMAC |
+| 34 | aes.encrypt.kwp | encrypt | aes | S | AES-KWP | kwp | AES-KWP wrap (RFC 5649) | — |
+| 35 | aes.decrypt.kwp | decrypt | aes | S | AES-KWP | kwp | AES-KWP unwrap (RFC 5649) | — |
 
 (The label of row 25 is literally `ECDSA signature (canonical fixed-width r||s)`; the
 `\|` above is markdown escaping.) Notes: HMAC binds to GENERIC keys only — both providers
 refuse HMAC on AES keys and CMAC/GMAC on generic secrets BEFORE any token call.
+Rows 34–35 (r2 addition, §11 D38) have no parameter: RFC 5649 fixes the initial value
+(A65959A6), so nothing is asked for.
 `rsa.decrypt.raw` accepts PUBLIC (public-exponent modexp = signature recovery, §5.8);
 CERTIFICATE stays excluded there (§4.3). `resolve_cli`/`available_for` filter on
 `curves`.
@@ -5904,6 +5920,12 @@ impl FakeBackend {
     pub(crate) fn reject_unwrap_with(&self, attr: u64, rv: u64) { .. }
     /// The attribute types of every C_UnwrapKey template seen, in call order.
     pub(crate) fn unwrap_templates(&self) -> Vec<Vec<u64>> { .. }
+    // AES-KWP addition (§11 D38; crate-private, test-only):
+    /// The CKF_* flags `mechanism_flags` reports for `ckm` on the token in `slot` (0 until
+    /// set; an unlisted ckm is CKR_MECHANISM_INVALID). For CKM_AES_KEY_WRAP_KWP and the
+    /// Luna CKM_AES_KWP the fake's encrypt/decrypt run real RFC 5649 with the object's
+    /// value as the key (an unwrap that fails → CKR_ENCRYPTED_DATA_INVALID).
+    pub(crate) fn set_mechanism_flags(&self, slot: u64, ckm: u64, flags: u64) { .. }
 }
 impl Backend for FakeBackend { .. }
 /// SoftHSM-like CKM set (c2 fake_pykcs11 DEFAULT_MECHANISMS, as codes; numeric order).
@@ -7048,6 +7070,7 @@ DC → IA5String; everything else UTF8String).
 | AES-CBC | `Crypter` over `aes_*_cbc()` with the IV and `pad(false)` + r2-owned PKCS7 | `padding=none` → `Mechanism::AesCbc(iv)` (`CKM_AES_CBC`); `padding=pkcs7` → `Mechanism::AesCbcPad(iv)` (`CKM_AES_CBC_PAD`) | memory-PKCS7 and `_PAD` must be byte-identical (KAT cross-check, §8; S0-verified); `iv` must be 16 bytes (`Param`) |
 | AES-GCM | `symm::Crypter` over `Cipher::aes_*_gcm()` (the `symm::encrypt_aead` computation, with AAD and data fed in ≤ 2³⁰-byte updates, §11 D12(m)), output **ct‖tag** truncated to `tag_bits/8`; decrypt sets the tag before `finalize` (a bad tag is an error) | a `CK_GCM_PARAMS` (owned mutable IV copy, AAD, `ulTagBits`) through `VendorDefinedMechanism` [V, S0] returns ct‖tag natively; `ulIvBits` is sent as 0 — PyKCS11's `AES_GCM_Mechanism` never set it (c2 parity; cryptoki's `GcmParams::new` would send 8·len(iv)) | AAD: always pass a non-NULL (possibly empty) buffer — SoftHSM builds reject NULL [V] (cryptoki passes a non-NULL pointer with length 0 for empty AAD, S0 capture). **[U]** FIPS HSMs may ignore the supplied IV and append their own — detect via output length, surface "HSM-generated IV" to the operator. Tamper on SoftHSM: `CKR_GENERAL_ERROR` (2.6.1) / `CKR_ENCRYPTED_DATA_INVALID` (2.7.0) |
 | AES-CTR | `Cipher::aes_*_ctr()` with the full 16-B counter block as IV (OpenSSL increments the whole block big-endian, = pyca) | `Mechanism::VendorDefined(VendorDefinedMechanism::new(MechanismType::AES_CTR, Some(&CK_AES_CTR_PARAMS { ulCounterBits: counter_bits, cb: counter_block })))` [V, S0] (cryptoki has no CTR variant; no `unsafe`) | default `counter_bits=128` reproduces pyca's semantics; cross-provider KAT required. Memory accepts only `counter_bits=128` and a full 16-byte `counter_block` (`Param`, c2 texts). SoftHSM refuses a counter that would wrap within `counter_bits` (`CKR_DATA_LEN_RANGE`) |
+| AES-KWP (r2 addition, §11 D38) | the EVP ciphers `id-aes{128,192,256}-wrap-pad` (`Cipher::aes_*_wrap_pad()`) on a `CipherCtx` with `FLAG_WRAP_ALLOW`, default IV, the whole input in ONE `cipher_update` (never chunked) — the engine the §5.5 key-wrap route already uses, but strict RFC 5649: no RFC 3394+PKCS#7 second dialect | ONE `C_Encrypt` / `C_Decrypt` with NULL parameters and the KWP mechanism chosen at login from the mechanism list and `C_GetMechanismInfo` flags only (never a version number): candidates, in order, `CKM_AES_KEY_WRAP_KWP` (0x210B), then — only when CK_TOKEN_INFO names a Thales Luna (manufacturer containing `safenet` or `thales`, or model containing `luna`, case-insensitive) — the vendor `CKM_AES_KWP` (0x80000171); a vendor id is never asked about on another device. Encrypt uses the first candidate with CKF_ENCRYPT, decrypt the first with CKF_DECRYPT; the mode is advertised when either exists, and the function without one → UnsupportedOperation `token lists no AES-KWP mechanism for C_Encrypt (no CKM_AES_KEY_WRAP_KWP with CKF_ENCRYPT)` (resp. `C_Decrypt`/`CKF_DECRYPT`). A failed flags read leaves that candidate out (logged) and never fails the login. `CKM_AES_KEY_WRAP_PAD` is never used (ambiguous wire format, §5.5), nor `C_WrapKey`/`C_UnwrapKey` (they move key objects, not data) | `encrypt <key> kwp <data>` wraps, `decrypt <key> kwp <data>` unwraps arbitrary bytes under an AES-128/192/256 key; no parameter, no IV prompt (the RFC fixes the alternative initial value A65959A6). Output is byte-exact RFC 5649 (= `openssl enc -id-aes256-wrap-pad`): ⌈n/8⌉·8 + 8 bytes for n plaintext bytes. Both providers check the RFC's input rules before any crypto call, same texts (table below). An unwrap whose integrity check fails (wrong key, altered data, bad length field or padding bytes) is one Crypto error and returns no plaintext; on PKCS#11 `CKR_ENCRYPTED_DATA_INVALID`, `CKR_ENCRYPTED_DATA_LEN_RANGE` and `CKR_DATA_INVALID` from `C_Decrypt` map to it, any other CKR goes through the §5.2 table. [U] SoftHSM 2.6.1/2.7.0 list no KWP mechanism for data, so the mode is not offered there; the Luna path is verified against FakeBackend only |
 | RSA-OAEP | `encrypt::Encrypter`/`Decrypter` with `Padding::PKCS1_OAEP`, `set_rsa_oaep_md(hash)`, `set_rsa_mgf1_md(mgf_hash)`, `set_rsa_oaep_label(label)` only when the label is non-empty | `Mechanism::RsaPkcsOaep(PkcsOaepParams::new(hash, mgf, PkcsOaepSource::empty() \| data_specified(&label)))` [V, S0]; tokens that reject non-SHA1 OAEP params (SoftHSM: SHA-1/MGF1-SHA1 with an empty label only) fall back to on-token raw RSA (`Mechanism::RsaX509`) + provider-side OAEP en/decoding (c2 L5/L13 fold-back), triggered by `CKR_ARGUMENTS_BAD` / `CKR_MECHANISM_PARAM_INVALID` | hash/MGF pair (CKM_SHAx, CKG_MGF1_SHAx); mgf_hash defaults to hash; an empty label is sent as NULL source data (c2 parity, S0 capture). Decrypt failures are detail-free (`RSA-OAEP decryption failed`) |
 | RSA-PKCS1 | `Encrypter`/`Decrypter` with `Padding::PKCS1` | `Mechanism::RsaPkcs` (`CKM_RSA_PKCS`) | decrypt failures detail-free (`RSA-PKCS1 decryption failed`). A ciphertext whose length is not the modulus size fails before OpenSSL is called (pre-validation table below). A full-length malformed ciphertext or a wrong key follows the linked OpenSSL (§11 D26): implicit rejection (pseudo-random plaintext, no error, byte-identical to c2) on OpenSSL ≥ 3.2 and on distro builds that backported it (the vendored release build; Ubuntu's 3.0.13), an error on an OpenSSL without it |
 | RSA-RAW | **hand-rolled** modexp: `BigNum::from_slice` + `mod_exp` + `to_vec_padded(k)` with `m ≥ n` refused (`r2-provider::rsa_raw_modexp`, shared) [S] — never OpenSSL `Padding::NONE`, which requires input length == k | `Mechanism::RsaX509` (`CKM_RSA_X_509`); decrypt with a PUBLIC ref (`…:pub`, §4.3) = software public-exponent modexp from CKA_MODULUS/CKA_PUBLIC_EXPONENT (signature recovery — tokens don't C_Decrypt with public handles: SoftHSM answers `CKR_KEY_FUNCTION_NOT_PERMITTED`, S0) | diagnostic feature; NOT constant-time in the memory provider (documented); input left-padded to modulus length (byte-identical to c2 for d and e, S0) |
@@ -7074,6 +7097,10 @@ text inside c2's rendering:
 | KW unwrap integrity failure | `Crypto`: `AES key unwrap failed: ` (pyca's `InvalidUnwrap()` has an empty message) |
 | KWP unwrap failures | the five outcomes of the §5.5 dual-dialect list, verbatim (blob > 16 bytes and not a multiple of 8 → `The length of the provided data is not a multiple of the block length.`; bad padding after RFC 3394; else `… blob matches neither …`), all with the dual-dialect hint |
 | KEK not 16/24/32 bytes | `The wrapping key must be a valid AES key length` (inside c2's wrap/unwrap prefix) |
+| AES-KWP (`encrypt … kwp`, both providers), empty data | `Crypto`: `AES-KWP wrap failed: the data to wrap must be at least 1 byte` |
+| AES-KWP (`decrypt … kwp`, both providers), input < 16 bytes | `Crypto`: `AES-KWP unwrap failed: the wrapped data must be at least 16 bytes, got <n>` |
+| AES-KWP (`decrypt … kwp`, both providers), input not a multiple of 8 bytes | `Crypto`: `AES-KWP unwrap failed: the wrapped data must be a multiple of 8 bytes, got <n>` |
+| AES-KWP unwrap integrity failure (both providers) | `Crypto`: `AES-KWP unwrap failed: integrity check failed (wrong key or altered data)` |
 | RSA-PKCS1 / RSA-OAEP decrypt or unwrap (memory), ciphertext length ≠ modulus size in bytes (OpenSSL left-pads a short PKCS#1 v1.5 ciphertext and answers with implicit-rejection plaintext; pyca checks `Ciphertext length must be equal to key size.` first) | `Crypto`, c2's detail-free text: `RSA-PKCS1 decryption failed` / `RSA-PKCS1 unwrap failed` (resp. `RSA-OAEP …`) |
 | RSA keygen below 1024 bits (OpenSSL generates 512/1000) | `Param` (`size_bits`): `invalid RSA key size <n>: key_size must be at least 1024-bits.` |
 | ECDH (memory) raw EC peer whose first byte is not `02`/`03`/`04` (OpenSSL accepts hybrid `06`/`07`) | `Param` (`peer`): `peer is not SPKI DER or an uncompressed EC point (0x04‖X‖Y): Unsupported elliptic curve point type` (§5.10) |
@@ -9296,6 +9323,29 @@ one OpenSSL's `X509` decoder accepts). Verified by R6 x509build tests
   r2-console `tests::keys_cmd::test_delete_refused_*`,
   `test_delete_allowed_on_configured_pkcs11_entry`,
   `tests::providers_cmd::test_providers_table_shows_protection`.
+
+**D38 — AES-KWP over data: `encrypt`/`decrypt … kwp` (r2 addition; user request 2026-12-17).**
+- *Description*: c2@408d6f2 used AES key wrap only to move keys (`copy`, `load --kek`,
+  `export --kek`, §5.5). r2 adds the canonical mechanism `AES-KWP` and the operations
+  `aes.encrypt.kwp` / `aes.decrypt.kwp` (§4.6.6 rows 34–35, cli `kwp`, no parameters):
+  RFC 5649 wrapping and unwrapping of arbitrary bytes under an AES key, through the
+  normal data input and output paths (§5.8). MemoryProvider always offers it; Pkcs11Provider
+  offers it when the token lists a KWP mechanism whose flags allow `C_Encrypt` or
+  `C_Decrypt` (CKM_AES_KEY_WRAP_KWP, or the vendor CKM_AES_KWP on a Thales Luna only).
+  §4 changes (§4.11; affected merged loops: R3, R4, R5a, R5b — additions only, no
+  signature changed): `r2_provider::mechanism::AES_KWP` and `CANONICAL_MECHANISMS` is
+  `[&str; 18]` (§4.5.3); `Backend::mechanism_flags` + `RawFns::mechanism_flags`
+  (C_GetMechanismInfo, inside the audited raw shim: no new `unsafe` site) (§4.5.6); the
+  §4.6.5 AES-KWP row; `builtin_aes::register_kwp` and rows 34–35 (§4.6.6);
+  `FakeBackend::set_mechanism_flags` (§4.10.4). No new dependency or crate edge.
+- *Reason*: key management systems export keys (also PKCS#8 private keys of several
+  kilobytes) wrapped with AES-KWP under an AES key the operator holds; the existing verbs
+  could only unwrap such a value into a key object, with the lenient two-dialect reading.
+- *Verified by*: r2-memory `memory_kwp::*` (RFC 5649 section 6 vectors both ways, all key
+  sizes, multi-kilobyte payloads, every flipped bit, wrong key, bad length field/padding,
+  input rules); r2-pkcs11 `tests::kwp::*` (selection by list + flags, Luna-only vendor id,
+  the vectors through FakeBackend) and `softhsm_crypto::softhsm_kwp_follows_the_mechanism_list_and_flags`;
+  r2-cli `e2e_kwp::*`; r2-ops `builtin_table_matches_the_spec_row_by_row`.
 
 **Resolved without deviation** (recorded so they are not mistaken for gaps):
 

@@ -64,6 +64,8 @@ struct Token {
     user_pin: String,
     so_pin: String,
     mechanisms: Vec<u64>,
+    /// CKF_* flags C_GetMechanismInfo reports, per CKM (0 when never set).
+    mechanism_flags: BTreeMap<u64, u64>,
     pin_locked: bool,
     logged_in: bool,
     so_logged_in: bool,
@@ -80,6 +82,7 @@ impl Token {
             user_pin: "1234".into(),
             so_pin: "4321".into(),
             mechanisms,
+            mechanism_flags: BTreeMap::new(),
             pin_locked: false,
             logged_in: false,
             so_logged_in: false,
@@ -185,6 +188,33 @@ pub(crate) const DEFAULT_MECHANISMS: &[u64] = &[
     0x2109, // CKM_AES_KEY_WRAP
     0x210A, // CKM_AES_KEY_WRAP_PAD
 ];
+
+/// CKM_AES_KEY_WRAP_KWP and Thales Luna's vendor CKM_AES_KWP: the fake runs real AES-KWP
+/// for these in `encrypt`/`decrypt` (never listed by default).
+const KWP_CKMS: [u64; 2] = [0x210B, crate::capability::LUNA_CKM_AES_KWP];
+
+/// RFC 5649 with `key` (16/24/32 bytes) in one OpenSSL update; None on any failure.
+fn kwp(key: &[u8], data: &[u8], encrypt: bool) -> Option<Vec<u8>> {
+    use openssl::cipher::Cipher;
+    use openssl::cipher_ctx::{CipherCtx, CipherCtxFlags};
+    let cipher = match key.len() {
+        16 => Cipher::aes_128_wrap_pad(),
+        24 => Cipher::aes_192_wrap_pad(),
+        32 => Cipher::aes_256_wrap_pad(),
+        _ => return None,
+    };
+    let mut ctx = CipherCtx::new().ok()?;
+    ctx.set_flags(CipherCtxFlags::FLAG_WRAP_ALLOW);
+    if encrypt {
+        ctx.encrypt_init(Some(cipher), Some(key), None).ok()?;
+    } else {
+        ctx.decrypt_init(Some(cipher), Some(key), None).ok()?;
+    }
+    let mut out = Vec::with_capacity(data.len() + 64);
+    ctx.cipher_update_vec(data, &mut out).ok()?;
+    ctx.cipher_final_vec(&mut out).ok()?;
+    Some(out)
+}
 
 /// The CKM code a MechSpec invokes.
 pub(crate) fn spec_ckm(spec: &MechSpec) -> u64 {
@@ -337,6 +367,12 @@ impl FakeBackend {
     /// The token in `slot` is pulled.
     pub(crate) fn remove_slot(&self, slot: u64) {
         self.state.borrow_mut().slots.remove(&slot);
+    }
+    /// The CKF_* flags `mechanism_flags` reports for `ckm` on the token in `slot`.
+    pub(crate) fn set_mechanism_flags(&self, slot: u64, ckm: u64, flags: u64) {
+        if let Some(token) = self.state.borrow_mut().slots.get_mut(&slot) {
+            token.mechanism_flags.insert(ckm, flags);
+        }
     }
     pub(crate) fn set_pin_locked(&self, slot: u64, locked: bool) {
         if let Some(token) = self.state.borrow_mut().slots.get_mut(&slot) {
@@ -629,6 +665,17 @@ impl FakeBackend {
             }
             return Ok(plain);
         }
+        if KWP_CKMS.contains(&code) {
+            // the real RFC 5649 transform, so known-answer tests run through the provider
+            return kwp(&secret, data, encrypt).ok_or_else(|| {
+                let code = if encrypt {
+                    rv::CKR_DATA_LEN_RANGE
+                } else {
+                    rv::CKR_ENCRYPTED_DATA_INVALID
+                };
+                fail(code, method)
+            });
+        }
         let ctx = format!("enc|{code}");
         if encrypt {
             let mut payload = data.to_vec();
@@ -766,6 +813,19 @@ impl Backend for FakeBackend {
         let mut codes = token.mechanisms.clone();
         codes.sort_unstable();
         Ok(codes)
+    }
+
+    fn mechanism_flags(&self, slot: u64, ckm: u64) -> BResult<u64> {
+        self.enter("mechanism_flags")?;
+        let state = self.state.borrow();
+        let token = state
+            .slots
+            .get(&slot)
+            .ok_or_else(|| fail(rv::CKR_SLOT_ID_INVALID, "mechanism_flags"))?;
+        if !token.mechanisms.contains(&ckm) {
+            return Err(fail(rv::CKR_MECHANISM_INVALID, "mechanism_flags"));
+        }
+        Ok(token.mechanism_flags.get(&ckm).copied().unwrap_or(0))
     }
 
     fn open_session(&self, slot: u64) -> BResult<()> {
