@@ -335,6 +335,7 @@ impl Pkcs11Provider {
                 )?;
                 self.crypt(&spec, handle, data, encrypt)
             }
+            mechanism::AES_KWP => self.kwp_cipher(handle, data, encrypt),
             mechanism::RSA_OAEP => self.rsa_oaep_cipher(handle, key, params, data, encrypt),
             mechanism::RSA_PKCS1 => {
                 let ckm = self.require_code("CKM_RSA_PKCS", name)?;
@@ -353,6 +354,64 @@ impl Pkcs11Provider {
                 ConsoleError::unsupported(format!("mechanism {name} cannot encrypt/decrypt"))
                     .into(),
             ),
+        }
+    }
+
+    /// `encrypt`/`decrypt … kwp` (§5.8): RFC 5649 over data in ONE C_Encrypt/C_Decrypt with
+    /// the KWP mechanism the token's flags allow for that function. The RFC's input rules
+    /// are checked before the token is called; a failed integrity check is a plain error.
+    fn kwp_cipher(&self, handle: u64, data: &[u8], encrypt: bool) -> OResult<Zeroizing<Vec<u8>>> {
+        let kwp = self.kwp_mechs();
+        let (ckm, function, flag) = if encrypt {
+            (kwp.encrypt, "C_Encrypt", "CKF_ENCRYPT")
+        } else {
+            (kwp.decrypt, "C_Decrypt", "CKF_DECRYPT")
+        };
+        let Some(ckm) = ckm else {
+            return Err(ConsoleError::unsupported(format!(
+                "token lists no AES-KWP mechanism for {function} (no CKM_AES_KEY_WRAP_KWP with {flag})"
+            ))
+            .into());
+        };
+        if encrypt && data.is_empty() {
+            return Err(ConsoleError::crypto(
+                "AES-KWP wrap failed: the data to wrap must be at least 1 byte",
+            )
+            .into());
+        }
+        if !encrypt && data.len() < 16 {
+            return Err(ConsoleError::crypto(format!(
+                "AES-KWP unwrap failed: the wrapped data must be at least 16 bytes, got {}",
+                data.len()
+            ))
+            .into());
+        }
+        if !encrypt && !data.len().is_multiple_of(8) {
+            return Err(ConsoleError::crypto(format!(
+                "AES-KWP unwrap failed: the wrapped data must be a multiple of 8 bytes, got {}",
+                data.len()
+            ))
+            .into());
+        }
+        match self.crypt(&mechs::simple(ckm, None), handle, data, encrypt) {
+            Err(OpError::Backend(err))
+                if !encrypt
+                    && matches!(
+                        ckr::code_of(&err),
+                        Some(
+                            rv::CKR_ENCRYPTED_DATA_INVALID
+                                | rv::CKR_ENCRYPTED_DATA_LEN_RANGE
+                                | rv::CKR_DATA_INVALID
+                        )
+                    ) =>
+            {
+                tracing::debug!(target: "r2::pkcs11", "AES-KWP unwrap refused: {err:?}");
+                Err(ConsoleError::crypto(
+                    "AES-KWP unwrap failed: integrity check failed (wrong key or altered data)",
+                )
+                .into())
+            }
+            other => other,
         }
     }
 

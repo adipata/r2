@@ -196,6 +196,27 @@ impl RawFns {
         Ok(codes.into_iter().map(crate::ulong_to_u64).collect())
     }
 
+    /// C_GetMechanismInfo: the CKF_* flags of one mechanism (which functions accept it).
+    pub(crate) fn mechanism_flags(&self, slot: u64, ckm: u64) -> BResult<u64> {
+        let f = entry!(self, C_GetMechanismInfo);
+        let slot = CK_SLOT_ID::try_from(slot).map_err(|_| {
+            BackendError::Ckr(Ckr {
+                code: rv::CKR_SLOT_ID_INVALID,
+                function: "C_GetMechanismInfo",
+            })
+        })?;
+        let ckm = cryptoki_sys::CK_MECHANISM_TYPE::try_from(ckm).map_err(|_| {
+            BackendError::Ckr(Ckr {
+                code: rv::CKR_MECHANISM_INVALID,
+                function: "C_GetMechanismInfo",
+            })
+        })?;
+        let mut info = cryptoki_sys::CK_MECHANISM_INFO::default();
+        // SAFETY: `info` is a valid, writable CK_MECHANISM_INFO out-parameter.
+        check(unsafe { f(slot, ckm, &mut info) }, "C_GetMechanismInfo")?;
+        Ok(crate::ulong_to_u64(info.flags))
+    }
+
     /// C_GetTokenInfo into a raw CK_TOKEN_INFO, decoded by [`decode_token_info`].
     pub(crate) fn token_info(&self, slot: u64) -> BResult<RawTokenInfo> {
         let f = entry!(self, C_GetTokenInfo);

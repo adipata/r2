@@ -83,6 +83,13 @@ fn mech(name: &str, params: Vec<(&str, ParamValue)>) -> MechanismInvocation {
     MechanismInvocation::new(name, map)
 }
 
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
 fn b(value: &[u8]) -> ParamValue {
     ParamValue::Bytes(value.to_vec())
 }
@@ -189,6 +196,62 @@ fn softhsm_cbc_round_trip_and_padding_modes() {
         provider.encrypt(&info, &pkcs7, plaintext).unwrap(),
         expected
     );
+    provider.shutdown().unwrap();
+}
+
+/// AES-KWP over data (§5.8, r2 addition): offered exactly when the token lists a KWP
+/// mechanism its flags allow in C_Encrypt/C_Decrypt. On such a build the RFC 5649 section 6
+/// vectors must come out byte-exact; elsewhere (SoftHSM 2.6.1 / 2.7.0 list
+/// CKM_AES_KEY_WRAP and CKM_AES_KEY_WRAP_PAD for key wrapping only) the mode is not
+/// advertised and refused before the token is asked.
+#[test]
+fn softhsm_kwp_follows_the_mechanism_list_and_flags() {
+    let _lock = r2_testkit::global_state_lock();
+    let provider = logged_in();
+    let label = unique_label();
+    let kek = unhex("5840df6e29b02af1ab493b705bf16ea1ae8338f4dcc176a8");
+    let mut material = KeyMaterial::new(KeyAlgorithm::Aes, KeyClass::Secret, kek);
+    material.size_bits = Some(192);
+    let info = provider
+        .import_key(&material, &label, Some(&session_template(&[])), None)
+        .unwrap();
+    let kwp = mech("AES-KWP", vec![]);
+    let vectors = [
+        (
+            "c37b7e6492584340bed12207808941155068f738",
+            "138bdeaa9b8fa7fc61f97742e72248ee5ae6ae5360d1ae6a5f54f373fa543b6a",
+        ),
+        ("466f7250617369", "afbeb0f07dfbf5419200f2ccb50bb24f"),
+    ];
+    if provider.supports("AES-KWP") {
+        for (plain, wrapped) in vectors {
+            assert_eq!(
+                provider.encrypt(&info, &kwp, &unhex(plain)).unwrap(),
+                unhex(wrapped)
+            );
+            assert_eq!(
+                provider
+                    .decrypt(&info, &kwp, &unhex(wrapped))
+                    .unwrap()
+                    .to_vec(),
+                unhex(plain)
+            );
+        }
+        let mut altered = unhex(vectors[0].1);
+        altered[5] ^= 1;
+        let err = provider.decrypt(&info, &kwp, &altered).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Crypto, "{}", err.message);
+    } else {
+        let err = provider
+            .encrypt(&info, &kwp, &unhex(vectors[0].0))
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::UnsupportedOperation);
+        assert_eq!(err.message, "softhsm does not support mechanism AES-KWP");
+        let err = provider
+            .decrypt(&info, &kwp, &unhex(vectors[0].1))
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::UnsupportedOperation);
+    }
     provider.shutdown().unwrap();
 }
 

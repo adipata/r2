@@ -585,6 +585,11 @@ impl super::Backend for CryptokiBackend {
         self.module()?.raw.mechanism_list(slot)
     }
 
+    fn mechanism_flags(&self, slot: u64, ckm: u64) -> BResult<u64> {
+        let _calls = raw::serialize_calls(); // §5.19: one PKCS#11 call at a time
+        self.module()?.raw.mechanism_flags(slot, ckm)
+    }
+
     fn open_session(&self, slot: u64) -> BResult<()> {
         let _calls = raw::serialize_calls(); // §5.19: one PKCS#11 call at a time
         let module = self.module()?;

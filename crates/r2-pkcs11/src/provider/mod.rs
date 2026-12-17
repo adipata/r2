@@ -51,6 +51,8 @@ struct State {
     pin: Option<SecretString>,
     keep_pin: bool,
     mech_codes: Vec<u64>,
+    /// The AES-KWP mechanism per function, probed with the mechanism list (§5.8).
+    kwp: crate::capability::KwpMechs,
 }
 
 pub struct Pkcs11Provider {
@@ -289,6 +291,43 @@ impl Pkcs11Provider {
         self.state.borrow().mech_codes.clone()
     }
 
+    /// The AES-KWP mechanism of the logged-in token per function (§5.8).
+    pub(crate) fn kwp_mechs(&self) -> crate::capability::KwpMechs {
+        self.state.borrow().kwp
+    }
+
+    /// Which listed KWP mechanism serves C_Encrypt / C_Decrypt: decided from the mechanism
+    /// list and C_GetMechanismInfo flags only. A failed flags read leaves that mechanism
+    /// out (logged), it never fails the login.
+    fn probe_kwp(
+        &self,
+        slot: u64,
+        codes: &[u64],
+        token: &TokenInfo,
+    ) -> crate::capability::KwpMechs {
+        let luna = crate::capability::is_luna(&token.manufacturer, &token.model);
+        let mut flags = Vec::new();
+        for code in crate::capability::kwp_candidates(codes, luna) {
+            match self.backend.mechanism_flags(slot, code) {
+                Ok(set) => flags.push((code, set)),
+                Err(err) => tracing::warn!(
+                    target: "r2::pkcs11",
+                    "{}: C_GetMechanismInfo(0x{code:08X}) failed: {err:?}",
+                    self.name
+                ),
+            }
+        }
+        let kwp = crate::capability::select_kwp(&flags);
+        tracing::debug!(
+            target: "r2::pkcs11",
+            "{}: AES-KWP candidates {flags:X?} -> encrypt {:X?}, decrypt {:X?}",
+            self.name,
+            kwp.encrypt,
+            kwp.decrypt
+        );
+        kwp
+    }
+
     fn token_label(&self) -> Option<String> {
         self.state.borrow().token.as_ref().map(|t| t.label.clone())
     }
@@ -350,6 +389,7 @@ impl Pkcs11Provider {
             state.logged_in = false;
             state.pin = None;
             state.mech_codes.clear();
+            state.kwp = crate::capability::KwpMechs::default();
         }
         if self.backend.has_session() {
             let _ = self.backend.close_session();
@@ -392,7 +432,9 @@ impl Pkcs11Provider {
         })();
         match attempt {
             Ok(Some((slot, codes))) => {
+                let kwp = self.probe_kwp(slot, &codes, &token);
                 let mut state = self.state.borrow_mut();
+                state.kwp = kwp;
                 state.slot = Some(slot);
                 state.token = Some(TokenInfo {
                     slot_id: slot,
@@ -675,8 +717,10 @@ impl r2_provider::Provider for Pkcs11Provider {
         };
         // commit state only after the whole sequence succeeded
         let count = codes.len();
+        let kwp = self.probe_kwp(token.slot_id, &codes, token);
         {
             let mut state = self.state.borrow_mut();
+            state.kwp = kwp;
             state.slot = Some(token.slot_id);
             state.token = Some(token.clone());
             state.logged_in = true;
@@ -727,14 +771,19 @@ impl r2_provider::Provider for Pkcs11Provider {
     }
 
     fn mechanisms(&self) -> BTreeSet<String> {
-        let codes = {
+        let (codes, kwp) = {
             let state = self.state.borrow();
             if !state.logged_in {
                 return BTreeSet::new();
             }
-            state.mech_codes.clone()
+            (state.mech_codes.clone(), state.kwp)
         };
-        crate::capability::fold_mechanisms(&codes, &self.custom_by_ckm)
+        let mut names = crate::capability::fold_mechanisms(&codes, &self.custom_by_ckm);
+        if kwp.any() {
+            // not a fold: listing a KWP CKM is not enough, C_Encrypt/C_Decrypt must take it
+            names.insert(r2_provider::mechanism::AES_KWP.to_string());
+        }
+        names
     }
 
     fn list_keys(&self) -> Result<Vec<KeyInfo>> {

@@ -111,3 +111,18 @@ pub fn register_builtin(reg: &mut OperationRegistry) -> Result<()> {
     );
     register_with_mirror(reg, gmac, Verb::Verify, "AES-GMAC MAC verification", None)
 }
+
+/// Registers rows 34–35 of the §4.6.6 table (r2 addition, §11 D38): AES-KWP over data.
+/// RFC 5649 fixes the initial value, so the rows have no parameter and nothing is asked.
+/// Applied last by `register_builtins`, so the rows of the c2 port keep their order.
+pub fn register_kwp(reg: &mut OperationRegistry) -> Result<()> {
+    let kwp = aes(
+        "aes.encrypt.kwp",
+        Verb::Encrypt,
+        mechanism::AES_KWP,
+        "kwp",
+        "AES-KWP wrap (RFC 5649)",
+        vec![],
+    );
+    register_with_mirror(reg, kwp, Verb::Decrypt, "AES-KWP unwrap (RFC 5649)", None)
+}

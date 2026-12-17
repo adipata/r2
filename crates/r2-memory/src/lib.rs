@@ -882,6 +882,10 @@ impl Provider for MemoryProvider {
             return engine::aes_cipher(&secret, name, &mech.params, data, true)
                 .map(|out| out.to_vec());
         }
+        if name == "AES-KWP" {
+            let secret = self.aes_secret(key, "encrypt")?;
+            return engine::aes_kwp(&secret, data, true).map(|out| out.to_vec());
+        }
         if RSA_CIPHER_MECHS.contains(&name) {
             let public = self.rsa_public_for(key, "encrypt")?;
             return match name {
@@ -916,6 +920,10 @@ impl Provider for MemoryProvider {
         if AES_CIPHER_MECHS.contains(&name) {
             let secret = self.aes_secret(key, "decrypt")?;
             return engine::aes_cipher(&secret, name, &mech.params, data, false);
+        }
+        if name == "AES-KWP" {
+            let secret = self.aes_secret(key, "decrypt")?;
+            return engine::aes_kwp(&secret, data, false);
         }
         if RSA_CIPHER_MECHS.contains(&name) {
             if name == "RSA-RAW" && key.key_class == KeyClass::Public {

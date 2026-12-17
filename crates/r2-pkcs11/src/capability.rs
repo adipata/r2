@@ -119,6 +119,61 @@ pub(crate) fn fold_sources() -> Vec<(&'static str, Vec<u64>)> {
     ]
 }
 
+/// Thales Luna's vendor id for AES-KWP (`CKM_AES_KWP`). A vendor-defined id can mean
+/// something else on another device, so it is considered on a Luna only ([`is_luna`]).
+pub(crate) const LUNA_CKM_AES_KWP: u64 = 0x8000_0171;
+
+/// The CKM that serves `encrypt`/`decrypt … kwp` (AES-KWP over data, §5.8), per function.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KwpMechs {
+    /// The KWP mechanism the token accepts in C_Encrypt (CKF_ENCRYPT).
+    pub(crate) encrypt: Option<u64>,
+    /// The KWP mechanism the token accepts in C_Decrypt (CKF_DECRYPT).
+    pub(crate) decrypt: Option<u64>,
+}
+
+impl KwpMechs {
+    pub(crate) fn any(self) -> bool {
+        self.encrypt.is_some() || self.decrypt.is_some()
+    }
+}
+
+/// A Thales (formerly SafeNet) Luna, told from CK_TOKEN_INFO's manufacturer and model.
+pub(crate) fn is_luna(manufacturer: &str, model: &str) -> bool {
+    let manufacturer = manufacturer.to_ascii_lowercase();
+    manufacturer.contains("safenet")
+        || manufacturer.contains("thales")
+        || model.to_ascii_lowercase().contains("luna")
+}
+
+/// The KWP mechanisms worth asking C_GetMechanismInfo about, in preference order: the
+/// standard CKM_AES_KEY_WRAP_KWP, then (on a Luna only) the vendor CKM_AES_KWP. Only ids
+/// the token lists; never CKM_AES_KEY_WRAP_PAD, whose wire format is ambiguous (§5.5).
+pub(crate) fn kwp_candidates(codes: &[u64], luna: bool) -> Vec<u64> {
+    let mut candidates = vec![ckm(sys::CKM_AES_KEY_WRAP_KWP)];
+    if luna {
+        candidates.push(LUNA_CKM_AES_KWP);
+    }
+    candidates.retain(|code| codes.contains(code));
+    candidates
+}
+
+/// Per function, the first candidate whose flags allow it. `flags` holds (ckm, CKF_*
+/// flags) in preference order.
+pub(crate) fn select_kwp(flags: &[(u64, u64)]) -> KwpMechs {
+    let first = |flag: sys::CK_FLAGS| {
+        let flag = crate::ulong_to_u64(flag);
+        flags
+            .iter()
+            .find(|(_, set)| set & flag != 0)
+            .map(|(code, _)| *code)
+    };
+    KwpMechs {
+        encrypt: first(sys::CKF_ENCRYPT),
+        decrypt: first(sys::CKF_DECRYPT),
+    }
+}
+
 /// The table below + `custom` ({ckm: id}: the id is advertised when `codes` lists ckm).
 pub(crate) fn fold_mechanisms(codes: &[u64], custom: &BTreeMap<u64, String>) -> BTreeSet<String> {
     fold_mechanisms_with(codes, custom, &EDDSA_VENDOR_CKMS)

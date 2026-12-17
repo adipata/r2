@@ -143,7 +143,7 @@ const PUB: &[KeyClass] = &[KeyClass::Public, KeyClass::Certificate];
 const PRIV_PUBK: &[KeyClass] = &[KeyClass::Private, KeyClass::Public];
 
 /// The §4.6.6 table: id, verb, algorithm, key_classes, mechanism, cli, label, param names.
-const TABLE: [Row; 33] = [
+const TABLE: [Row; 35] = [
     (
         "aes.encrypt.ecb",
         Verb::Encrypt,
@@ -473,6 +473,26 @@ const TABLE: [Row; 33] = [
         "hmac",
         "HMAC verification",
         &["hash", "mac_len"],
+    ),
+    (
+        "aes.encrypt.kwp",
+        Verb::Encrypt,
+        KeyAlgorithm::Aes,
+        S,
+        "AES-KWP",
+        "kwp",
+        "AES-KWP wrap (RFC 5649)",
+        &[],
+    ),
+    (
+        "aes.decrypt.kwp",
+        Verb::Decrypt,
+        KeyAlgorithm::Aes,
+        S,
+        "AES-KWP",
+        "kwp",
+        "AES-KWP unwrap (RFC 5649)",
+        &[],
     ),
 ];
 

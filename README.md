@@ -48,6 +48,8 @@ The memory provider (`mem`) works immediately, no configuration:
 ```text
 r2> generate mem aes size=256 --label demo
 r2> encrypt mem:demo gcm iv=0x000102030405060708090a0b deadbeef   # footer: "<n> bytes in <t>"
+r2> encrypt mem:demo kwp --in rsa-key.p8 --out rsa-key.kwp --outformat raw   # AES-KWP wrap
+r2> decrypt mem:demo kwp --in rsa-key.kwp          # unwrap; hex, base64 or a file
 r2> generate mem generic size=256 --label mac     # CKK_GENERIC_SECRET (HMAC key)
 r2> sign mem:mac hmac hash=sha256 deadbeef
 r2> random mem 32                                 # 32 bytes from the provider's RNG
@@ -64,6 +66,13 @@ the IV; an empty answer there draws a random IV from the provider and prints it)
 omitted data opens a paste prompt that ends with an empty line. Results show how long the
 provider operation took (`in 4ms` after a result line, `<n> bytes in <t>` under a hex
 result).
+
+`kwp` is AES Key Wrap with Padding (RFC 5649, NIST SP 800-38F KWP, PKCS#11
+`CKM_AES_KEY_WRAP_KWP`): `encrypt` wraps and `decrypt` unwraps data of any length under an
+AES key, byte-compatible with HSMs and `openssl enc -id-aes256-wrap-pad`. It takes no IV
+(the RFC fixes it), and an unwrap that fails its integrity check (wrong key, altered data)
+is an error with no output. On a PKCS#11 token the mode appears in `ops` when the token
+lists a KWP mechanism for encrypt/decrypt (on a Thales Luna also the vendor `CKM_AES_KWP`).
 
 Objects are keys (AES, generic secret, RSA, EC incl. Ed25519/Ed448/X25519/X448),
 certificates and data objects; `keys` lists every object a provider holds — on PKCS#11

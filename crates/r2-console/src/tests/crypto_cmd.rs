@@ -447,6 +447,7 @@ fn select_list_is_sorted_by_cli_name() {
             "ctr — AES-CTR encryption",
             "ecb — AES-ECB encryption",
             "gcm — AES-GCM authenticated encryption",
+            "kwp — AES-KWP wrap (RFC 5649)",
         ]]
     );
     assert!(has_call(&mem, &["encrypt", "mem:aeskey", "AES-ECB", "4B"]));
@@ -1004,6 +1005,7 @@ fn ops_table_rows_follow_merge_order() {
         ("encrypt", "ctr"),
         ("encrypt", "ecb"),
         ("encrypt", "gcm"),
+        ("encrypt", "kwp"),
         ("encrypt", "oaep"),
         ("encrypt", "pkcs1"),
         ("encrypt", "raw"),
@@ -1011,6 +1013,7 @@ fn ops_table_rows_follow_merge_order() {
         ("decrypt", "ctr"),
         ("decrypt", "ecb"),
         ("decrypt", "gcm"),
+        ("decrypt", "kwp"),
         ("decrypt", "oaep"),
         ("decrypt", "pkcs1"),
         ("decrypt", "raw"),
@@ -1195,7 +1198,16 @@ fn test_complete_ref_then_mech_then_params() {
     assert!(mechs.contains(&"--out".to_owned()));
     assert_eq!(
         mechs,
-        ["cbc", "ctr", "ecb", "gcm", "--in", "--out", "--outformat"]
+        [
+            "cbc",
+            "ctr",
+            "ecb",
+            "gcm",
+            "kwp",
+            "--in",
+            "--out",
+            "--outformat"
+        ]
     );
     let params = complete(&ctx, "encrypt", &["encrypt", "mem:aeskey", "gcm"], "");
     assert!(params.contains(&"iv=".to_owned()));

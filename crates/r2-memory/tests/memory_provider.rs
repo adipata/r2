@@ -59,6 +59,7 @@ fn test_advertises_every_canonical_mechanism() {
         "AES-KEY-WRAP-PAD",
         "RSA-AES-KEY-WRAP",
         "HMAC",
+        "AES-KWP",
     ]
     .iter()
     .map(|s| (*s).to_owned())

@@ -129,6 +129,9 @@ pub(crate) trait Backend {
     fn token_info(&self, slot: u64) -> BResult<RawTokenInfo>;
     /// Unfiltered C_GetMechanismList (RawFns).
     fn mechanism_list(&self, slot: u64) -> BResult<Vec<u64>>;
+    /// C_GetMechanismInfo (RawFns): the CKF_* flags of `ckm` on the token in `slot`, i.e.
+    /// which functions (CKF_ENCRYPT, CKF_DECRYPT, CKF_WRAP, …) accept it (§5.8 AES-KWP).
+    fn mechanism_flags(&self, slot: u64, ckm: u64) -> BResult<u64>;
     /// CKF_SERIAL_SESSION|CKF_RW_SESSION; replaces (closes) the current session.
     fn open_session(&self, slot: u64) -> BResult<()>;
     fn close_session(&self) -> BResult<()>;
