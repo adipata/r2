@@ -240,6 +240,7 @@ impl LineReader for ReedlineReader {
             left: prompt,
             indicator: true,
         };
+        crate::api::note_terminal_prompt(); // §5.21: this editor's idle callback serves it
         loop {
             indicator::reset();
             let signal = self.command.read_line(&prompt).map_err(io::Error::other)?;
@@ -308,11 +309,17 @@ impl DegradingReader {
             return;
         }
         let _ = crossterm::terminal::disable_raw_mode();
+        // §5.21: plain reads have no idle callback, so nothing would answer the API
+        let api = if crate::api::terminal_lost() {
+            "; the API was stopped"
+        } else {
+            ""
+        };
         // one of the two sanctioned stderr warnings (§4.1.3)
         let mut stderr = io::stderr().lock();
         let _ = writeln!(
             stderr,
-            "warning: line editor unavailable ({err}); continuing with plain input"
+            "warning: line editor unavailable ({err}); continuing with plain input{api}"
         );
     }
 }

@@ -5,7 +5,7 @@ use r2_core::error::Result;
 use r2_core::keys::{Curve, KeyAlgorithm, KeyClass};
 use r2_provider::mechanism;
 
-use crate::model::build::{bytes, bytes_empty, choice, int, register_with_mirror, spec};
+use crate::model::build::{bytes, bytes_empty, choice, int, prehashed, register_with_mirror, spec};
 use crate::model::{OperationSpec, Verb};
 use crate::registry::OperationRegistry;
 
@@ -39,7 +39,10 @@ pub fn register_builtin(reg: &mut OperationRegistry) -> Result<()> {
         mechanism::ECDSA,
         "ecdsa",
         "ECDSA signature (canonical fixed-width r||s)",
-        vec![choice("hash", "Hash algorithm", "sha256", HASHES_SIGN)],
+        vec![
+            choice("hash", "Hash algorithm", "sha256", HASHES_SIGN),
+            prehashed(),
+        ],
     );
     register_with_mirror(
         reg,

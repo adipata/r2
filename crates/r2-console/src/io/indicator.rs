@@ -105,6 +105,8 @@ pub(crate) fn idle_tick(print: &dyn Fn(String)) {
     for line in crate::cache::take_notices(false) {
         print(line);
     }
+    // §5.21: answer the API requests that are waiting (one line each above the prompt)
+    crate::api::service(print);
     let Ok((columns, _)) = crossterm::terminal::size() else {
         return;
     };

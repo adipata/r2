@@ -681,6 +681,48 @@ fn pss_saltlen(pss: &engine::Pss) -> RsaPssSaltlen {
     RsaPssSaltlen::custom(i32::try_from(pss.salt_len).unwrap_or(i32::MAX))
 }
 
+/// §5.9 `prehashed`: sign `digest` as it is (no hashing), after `setup` chose the padding.
+fn sign_digest<T: openssl::pkey::HasPrivate>(
+    key: &PKey<T>,
+    digest: &[u8],
+    setup: impl FnOnce(&mut openssl::pkey_ctx::PkeyCtx<T>) -> std::result::Result<(), ErrorStack>,
+) -> std::result::Result<Vec<u8>, ErrorStack> {
+    let mut ctx = openssl::pkey_ctx::PkeyCtx::new(key)?;
+    ctx.sign_init()?;
+    setup(&mut ctx)?;
+    let mut signature = Vec::new();
+    ctx.sign_to_vec(digest, &mut signature)?;
+    Ok(signature)
+}
+
+/// §5.9 `prehashed`: verify `signature` over `digest`; every backend failure is "not valid"
+/// (as the hashing paths, pyca InvalidSignature).
+fn verify_digest<T: openssl::pkey::HasPublic>(
+    key: &PKey<T>,
+    digest: &[u8],
+    signature: &[u8],
+    setup: impl FnOnce(&mut openssl::pkey_ctx::PkeyCtx<T>) -> std::result::Result<(), ErrorStack>,
+) -> bool {
+    let run = || -> std::result::Result<bool, ErrorStack> {
+        let mut ctx = openssl::pkey_ctx::PkeyCtx::new(key)?;
+        ctx.verify_init()?;
+        setup(&mut ctx)?;
+        ctx.verify(digest, signature)
+    };
+    run().unwrap_or(false)
+}
+
+/// The RSA-PSS settings of a `PkeyCtx` signing or verifying a digest.
+fn pss_digest_setup<T>(
+    ctx: &mut openssl::pkey_ctx::PkeyCtx<T>,
+    pss: &engine::Pss,
+) -> std::result::Result<(), ErrorStack> {
+    ctx.set_rsa_padding(openssl::rsa::Padding::PKCS1_PSS)?;
+    ctx.set_signature_md(engine::md(&pss.hash_name))?;
+    ctx.set_rsa_mgf1_md(engine::md(&pss.mgf_name))?;
+    ctx.set_rsa_pss_saltlen(pss_saltlen(pss))
+}
+
 impl Provider for MemoryProvider {
     fn name(&self) -> &str {
         &self.name
@@ -964,6 +1006,18 @@ impl Provider for MemoryProvider {
             let private = self.rsa_private(key, "sign")?;
             return match name {
                 "RSA-PKCS1" => {
+                    if let Some(hash) = engine::prehashed(params, data)? {
+                        return sign_digest(&private, data, |ctx| {
+                            ctx.set_rsa_padding(openssl::rsa::Padding::PKCS1)?;
+                            ctx.set_signature_md(engine::md(&hash))
+                        })
+                        .map_err(|err| {
+                            ConsoleError::crypto(format!(
+                                "RSA-PKCS1 signing failed: {}",
+                                ossl_reason(&err)
+                            ))
+                        });
+                    }
                     let (md, _) = engine::digest(&engine::hash_param(params)?);
                     let run = || -> std::result::Result<Vec<u8>, ErrorStack> {
                         let mut signer = Signer::new(md, &private)?;
@@ -984,6 +1038,15 @@ impl Provider for MemoryProvider {
                         return Err(ConsoleError::crypto(
                             "RSA-PSS signing failed: salt_length must be zero or greater.",
                         ));
+                    }
+                    if engine::prehashed(params, data)?.is_some() {
+                        return sign_digest(&private, data, |ctx| pss_digest_setup(ctx, &pss))
+                            .map_err(|err| {
+                                ConsoleError::crypto(format!(
+                                    "RSA-PSS signing failed: {}",
+                                    ossl_reason(&err)
+                                ))
+                            });
                     }
                     let run = || -> std::result::Result<Vec<u8>, ErrorStack> {
                         let mut signer = Signer::new(pss.hash, &private)?;
@@ -1008,8 +1071,12 @@ impl Provider for MemoryProvider {
         }
         if name == "ECDSA" {
             let private = self.private_of(key, "sign", &[Id::EC], "an EC")?;
+            let prehashed = engine::prehashed(params, data)?.is_some();
             let (md, _) = engine::digest(&engine::hash_param(params)?);
             let run = || -> std::result::Result<Vec<u8>, ErrorStack> {
+                if prehashed {
+                    return sign_digest(&private, data, |_| Ok(()));
+                }
                 let mut signer = Signer::new(md, &private)?;
                 signer.update(data)?;
                 signer.sign_to_vec()
@@ -1051,6 +1118,12 @@ impl Provider for MemoryProvider {
         match name {
             "RSA-PKCS1" => {
                 let public = self.rsa_public_for(key, "verify")?;
+                if let Some(hash) = engine::prehashed(params, data)? {
+                    return Ok(verify_digest(&public, data, signature, |ctx| {
+                        ctx.set_rsa_padding(openssl::rsa::Padding::PKCS1)?;
+                        ctx.set_signature_md(engine::md(&hash))
+                    }));
+                }
                 let (md, _) = engine::digest(&engine::hash_param(params)?);
                 let run = || -> std::result::Result<bool, ErrorStack> {
                     let mut verifier = Verifier::new(md, &public)?;
@@ -1067,6 +1140,11 @@ impl Provider for MemoryProvider {
                     return Err(ConsoleError::crypto(
                         "RSA-PSS verification failed: salt_length must be zero or greater.",
                     ));
+                }
+                if engine::prehashed(params, data)?.is_some() {
+                    return Ok(verify_digest(&public, data, signature, |ctx| {
+                        pss_digest_setup(ctx, &pss)
+                    }));
                 }
                 let mut verifier = Verifier::new(pss.hash, &public)
                     .and_then(|mut verifier| {
@@ -1109,10 +1187,14 @@ impl Provider for MemoryProvider {
                 if signature.len() != 2 * width {
                     return Ok(false);
                 }
+                let prehashed = engine::prehashed(params, data)?.is_some();
                 let (md, _) = engine::digest(&engine::hash_param(params)?);
                 let Ok(der) = ecdsa_rs_to_der(signature) else {
                     return Ok(false);
                 };
+                if prehashed {
+                    return Ok(verify_digest(&public, data, &der, |_| Ok(())));
+                }
                 let run = || -> std::result::Result<bool, ErrorStack> {
                     let mut verifier = Verifier::new(md, &public)?;
                     verifier.update(data)?;

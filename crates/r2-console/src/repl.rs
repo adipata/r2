@@ -93,6 +93,7 @@ pub fn run_repl(ctx: &Rc<AppContext>, debug: bool, commands: Rc<CommandTable>) {
         Rc::clone(ctx),
         Rc::clone(&commands),
     )));
+    crate::api::install(ctx);
     loop {
         crate::cache::service(ctx);
         let buffer = match read_buffer(ctx) {
@@ -131,6 +132,7 @@ pub fn run_repl(ctx: &Rc<AppContext>, debug: bool, commands: Rc<CommandTable>) {
     // exit never waits for a loader: stop them; a loader still inside a PKCS#11 call keeps
     // its module from being finalized (§5.19)
     crate::cache::stop_all();
+    crate::api::stop();
 }
 
 /// The single error-rendering boundary (§4.2).

@@ -6,7 +6,9 @@ use r2_core::error::Result;
 use r2_core::keys::{KeyAlgorithm, KeyClass};
 use r2_provider::mechanism;
 
-use crate::model::build::{bytes_empty, choice, int, mirror_choice, register_with_mirror, spec};
+use crate::model::build::{
+    bytes_empty, choice, int, mirror_choice, prehashed, register_with_mirror, spec,
+};
 use crate::model::{OperationSpec, ParamSpec, Verb};
 use crate::registry::OperationRegistry;
 
@@ -106,7 +108,10 @@ pub fn register_builtin(reg: &mut OperationRegistry) -> Result<()> {
         mechanism::RSA_PKCS1,
         "pkcs1",
         "RSA PKCS#1 v1.5 signature",
-        vec![choice("hash", "Hash algorithm", "sha256", HASHES_SIGN)],
+        vec![
+            choice("hash", "Hash algorithm", "sha256", HASHES_SIGN),
+            prehashed(),
+        ],
     );
     register_with_mirror(
         reg,
@@ -137,6 +142,7 @@ pub fn register_builtin(reg: &mut OperationRegistry) -> Result<()> {
                 "Salt length in bytes (empty = digest length, -1 = maximum)",
                 None,
             ),
+            prehashed(),
         ],
     );
     register_with_mirror(

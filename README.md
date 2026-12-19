@@ -52,6 +52,7 @@ r2> encrypt mem:demo kwp --in rsa-key.p8 --out rsa-key.kwp --outformat raw   # A
 r2> decrypt mem:demo kwp --in rsa-key.kwp          # unwrap; hex, base64 or a file
 r2> generate mem generic size=256 --label mac     # CKK_GENERIC_SECRET (HMAC key)
 r2> sign mem:mac hmac hash=sha256 deadbeef
+r2> sign hsm:ca ecdsa prehashed=yes 0x2cf24d…9824   # sign a SHA-256 digest you computed
 r2> random mem 32                                 # 32 bytes from the provider's RNG
 r2> load mem data 48656c6c6f --label note        # CKO_DATA: opaque bytes
 r2> load mem --file server.pem --format cert --label srv   # X.509 certificate
@@ -110,6 +111,19 @@ loading and keeps what was read; `keys` shows what is cached, then waits for the
 r2> login prodhsm --no-cache       # log in without loading the cache
 r2> cache                          # state of each provider's cache
 r2> cache prodhsm                  # (re)load it in the background
+```
+
+Other programs can use the keys you unlocked through a local HTTP API (list keys, sign,
+verify). It is off until you start it, listens on `127.0.0.1:7272` by default, and asks
+clients for a generated API key on any other address. Requests are answered while r2 waits
+at its prompt, and each one shows a line above it. The API for client authors is in
+[docs/api.md](docs/api.md):
+
+```text
+r2> api start                      # this machine only, no API key
+r2> api start 0.0.0.0              # all interfaces; prints the API key clients must send
+r2> api                            # address, key or not, requests answered
+r2> api stop
 ```
 
 Keys on PKCS#11 tokens go through a checklist template editor before creation — defaults

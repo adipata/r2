@@ -332,7 +332,7 @@ const TABLE: [Row; 35] = [
         "RSA-PKCS1",
         "pkcs1",
         "RSA PKCS#1 v1.5 signature",
-        &["hash"],
+        &["hash", "prehashed"],
     ),
     (
         "rsa.verify.pkcs1",
@@ -342,7 +342,7 @@ const TABLE: [Row; 35] = [
         "RSA-PKCS1",
         "pkcs1",
         "RSA PKCS#1 v1.5 signature verification",
-        &["hash"],
+        &["hash", "prehashed"],
     ),
     (
         "rsa.sign.pss",
@@ -352,7 +352,7 @@ const TABLE: [Row; 35] = [
         "RSA-PSS",
         "pss",
         "RSA-PSS signature",
-        &["hash", "mgf_hash", "salt_len"],
+        &["hash", "mgf_hash", "salt_len", "prehashed"],
     ),
     (
         "rsa.verify.pss",
@@ -362,7 +362,7 @@ const TABLE: [Row; 35] = [
         "RSA-PSS",
         "pss",
         "RSA-PSS signature verification",
-        &["hash", "mgf_hash", "salt_len"],
+        &["hash", "mgf_hash", "salt_len", "prehashed"],
     ),
     (
         "rsa.sign.raw",
@@ -392,7 +392,7 @@ const TABLE: [Row; 35] = [
         "ECDSA",
         "ecdsa",
         "ECDSA signature (canonical fixed-width r||s)",
-        &["hash"],
+        &["hash", "prehashed"],
     ),
     (
         "ec.verify.ecdsa",
@@ -402,7 +402,7 @@ const TABLE: [Row; 35] = [
         "ECDSA",
         "ecdsa",
         "ECDSA signature verification",
-        &["hash"],
+        &["hash", "prehashed"],
     ),
     (
         "ec.sign.eddsa",

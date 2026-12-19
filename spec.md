@@ -727,7 +727,7 @@ Third-party dependencies per crate (normal dependencies; versions in §4.1.4):
 | r2-memory | `openssl`, `secrecy`, `zeroize`, `tracing` |
 | r2-pkcs11 | `cryptoki`, `cryptoki-sys`, `libloading`, `openssl`, `secrecy`, `zeroize`, `indexmap`, `tracing` |
 | r2-services | `secrecy`, `zeroize`, `indexmap`, `tracing` |
-| r2-console | `reedline`, `crossterm`, `nu-ansi-term`, `rpassword`, `indicatif`, `console`, `anstream`, `anstyle`, `unicode-width`, `secrecy`, `zeroize`, `indexmap`, `tracing` |
+| r2-console | `reedline`, `crossterm`, `nu-ansi-term`, `rpassword`, `indicatif`, `console`, `anstream`, `anstyle`, `unicode-width`, `secrecy`, `zeroize`, `indexmap`, `serde_json`, `hex`, `base64`, `tracing` |
 | r2-cli | `clap`, `ctrlc`, `tracing`, `tracing-subscriber`, `regex` |
 | r2-testkit | `openssl`, `secrecy`, `zeroize`, `indexmap` |
 | dev (any crate) | `tempfile`, `assert_cmd`, `insta` |
@@ -742,6 +742,7 @@ reviews can check a new line quickly):
 | `der`, `spki`, `x509-cert`, `const-oid` | `r2-core` only |
 | `openssl-src` | `r2-core` only, as an optional `[build-dependencies]` entry enabled by `vendored-openssl` (it is never called; it only unifies features with openssl-sys's own openssl-src build-dependency) |
 | `serde_yaml_ng`, `yaml-rust2` | `r2-config` only (other crates use `r2_config::yaml`, §4.8.5) |
+| `serde_json` | `r2-console` only, and there only in `api` (the local HTTP API's request and response bodies, §5.21); no other JSON is read or written |
 | `reedline`, `crossterm`, `nu-ansi-term`, `rpassword`, `indicatif`, `console` | `r2-console` only (`nu-ansi-term` is reedline 0.49's `Style` type: `StyledText`, `DefaultHinter::with_style`; reedline does not re-export it) |
 | `anstyle` | `r2-core` (renderer), `r2-console` |
 | `unicode-width` | `r2-console` (r2-core's renderer measures with rich's own cell table, §4.9.2) |
@@ -864,6 +865,7 @@ serde_yaml_ng  = "0.10"             # Value / Mapping tree only (r2 parses and e
 yaml-rust2     = { version = "0.13", default-features = false }   # event parser (scalar styles)
 hex            = "0.4"
 base64         = "0.22"
+serde_json     = "1"                # r2-console only: the local HTTP API bodies (§5.21)
 reedline       = { version = "=0.49.0", features = ["external_printer", "idle_callback"] }  # §5.19: load notices, prompt indicator
 crossterm      = { version = "=0.29.0", features = ["use-dev-tty"] }   # burst-stall fix, S0 spike 3
 nu-ansi-term   = "0.50"             # reedline 0.49's Style type (StyledText, DefaultHinter::with_style)
@@ -3121,6 +3123,14 @@ pub fn param_int(params: &Params, name: &str, default: i64) -> Result<i64> { .. 
 /// Param "parameter '{name}' must be a string" (param_name = name). Pkcs11Provider and
 /// FakeProvider read string builtin params (hash, mgf_hash, padding, kdf) through it.
 pub fn param_str<'a>(params: &'a Params, name: &str, default: &'a str) -> Result<&'a str> { .. }
+/// r2 addition (§5.9 `prehashed`, §11 D40): absent → `default`; `Bool(b)` → b; `Str(s)`/
+/// `Enum(s)` → the resolver's boolean words (true/false/yes/no/on/off/1/0, any case);
+/// anything else → Param "parameter '{name}' must be a boolean" (param_name = name).
+pub fn param_bool(params: &Params, name: &str, default: bool) -> Result<bool> { .. }
+/// r2 addition (§5.9): `data_len != digest_size` → Param "prehashed data must be a {hash}
+/// digest ({size} bytes), got {len} bytes" (param_name "prehashed", hint "send the digest
+/// itself, or drop prehashed to let r2 hash the data").
+pub fn check_prehashed(hash_name: &str, digest_size: usize, data_len: usize) -> Result<()> { .. }
 /// c2 memory `_param_choice`/`_validate_choice`: absent → `default`; else the value's text
 /// (`Str`/`Enum` verbatim, `Int` decimal, `Bool` `text::py_bool`, `Bytes`
 /// `text::py_bytes_repr`, `KeyRef` its `key_ref.display()` — unreachable in practice,
@@ -3471,6 +3481,7 @@ clears it, §4.6.2). Shared param lists:
 - **OAEP**: `hash:ENUM "Hash algorithm" opt="sha256" {sha1,sha256,sha384,sha512}`; `mgf_hash:ENUM "MGF1 hash algorithm (defaults to hash)" from=hash {sha1,sha256,sha384,sha512}`; `label:BYTES "OAEP label (empty for none)" opt=b""`
 - **SIGNHASH**: `hash:ENUM "Hash algorithm" opt="sha256" {sha1,sha224,sha256,sha384,sha512}`
 - **PSS**: SIGNHASH; `mgf_hash:ENUM "MGF1 hash algorithm (defaults to hash)" from=hash {sha1,sha224,sha256,sha384,sha512}`; `salt_len:INT "Salt length in bytes (empty = digest length, -1 = maximum)" opt=None` (absent → digest length; -1 → provider resolves ceil(bits/8) − hLen − 2)
+- **PREHASHED** (r2 addition, §5.9, §11 D40): `prehashed:BOOL "Data is already the digest (true = sign it as is)" opt=false`, always the last parameter
 - **ECDH**: `peer:BYTES "Peer public key (SPKI DER or raw point 0x04||X||Y)" req`; `kdf:ENUM "KDF applied to the shared secret" opt="null" {null,sha1,sha256,sha384,sha512}`; `shared_data:BYTES "KDF shared data (empty for none)" opt=b""`; `out_len:INT "Output length in bytes (0 = curve size)" opt=0`
 - **X25519**: `peer:BYTES "Peer public key (SPKI DER or raw 32-byte u-coordinate)" req`
 - **X448**: `peer:BYTES "Peer public key (SPKI DER or raw 56-byte u-coordinate)" req`
@@ -3499,14 +3510,14 @@ PUB = {PUBLIC, CERTIFICATE}, PRIV∪PUBK = {PRIVATE, PUBLIC}.
 | 16 | rsa.decrypt.pkcs1 | decrypt | rsa | PRIV | RSA-PKCS1 | pkcs1 | RSA PKCS#1 v1.5 decryption | — |
 | 17 | rsa.encrypt.raw | encrypt | rsa | PUB | RSA-RAW | raw | Raw RSA (textbook) encryption — input left-padded to modulus length | — |
 | 18 | rsa.decrypt.raw | decrypt | rsa | PRIV∪PUBK | RSA-RAW | raw | Raw RSA (textbook) decryption — input left-padded to modulus length | — |
-| 19 | rsa.sign.pkcs1 | sign | rsa | PRIV | RSA-PKCS1 | pkcs1 | RSA PKCS#1 v1.5 signature | SIGNHASH |
-| 20 | rsa.verify.pkcs1 | verify | rsa | PUB | RSA-PKCS1 | pkcs1 | RSA PKCS#1 v1.5 signature verification | SIGNHASH |
-| 21 | rsa.sign.pss | sign | rsa | PRIV | RSA-PSS | pss | RSA-PSS signature | PSS |
-| 22 | rsa.verify.pss | verify | rsa | PUB | RSA-PSS | pss | RSA-PSS signature verification | PSS |
+| 19 | rsa.sign.pkcs1 | sign | rsa | PRIV | RSA-PKCS1 | pkcs1 | RSA PKCS#1 v1.5 signature | SIGNHASH, PREHASHED |
+| 20 | rsa.verify.pkcs1 | verify | rsa | PUB | RSA-PKCS1 | pkcs1 | RSA PKCS#1 v1.5 signature verification | SIGNHASH, PREHASHED |
+| 21 | rsa.sign.pss | sign | rsa | PRIV | RSA-PSS | pss | RSA-PSS signature | PSS, PREHASHED |
+| 22 | rsa.verify.pss | verify | rsa | PUB | RSA-PSS | pss | RSA-PSS signature verification | PSS, PREHASHED |
 | 23 | rsa.sign.raw | sign | rsa | PRIV | RSA-RAW | raw | Raw RSA signature — caller supplies the padded block | — |
 | 24 | rsa.verify.raw | verify | rsa | PUB | RSA-RAW | raw | Raw RSA signature verification — caller supplies the padded block | — |
-| 25 | ec.sign.ecdsa | sign | ec | PRIV | ECDSA | ecdsa | ECDSA signature (canonical fixed-width r\|\|s) | SIGNHASH |
-| 26 | ec.verify.ecdsa | verify | ec | PUB | ECDSA | ecdsa | ECDSA signature verification | SIGNHASH |
+| 25 | ec.sign.ecdsa | sign | ec | PRIV | ECDSA | ecdsa | ECDSA signature (canonical fixed-width r\|\|s) | SIGNHASH, PREHASHED |
+| 26 | ec.verify.ecdsa | verify | ec | PUB | ECDSA | ecdsa | ECDSA signature verification | SIGNHASH, PREHASHED |
 | 27 | ec.sign.eddsa | sign | ec-edwards | PRIV | EDDSA | eddsa | EdDSA signature (Ed25519/Ed448, raw) | — |
 | 28 | ec.verify.eddsa | verify | ec-edwards | PUB | EDDSA | eddsa | EdDSA signature verification | — |
 | 29 | ec.derive.ecdh | derive | ec | PRIV | ECDH | ecdh | ECDH key agreement | ECDH |
@@ -6265,6 +6276,8 @@ logout <provider>
 init-pin <provider> [<token-label> | --slot <n>] [--so-pin <pin>] [--new-pin <pin>]
                                   # SO login + C_InitPIN: set/reset the user PIN (§5.18, D35)
 cache [<provider> | stop]         # key cache status / (re)load in the background / stop (§5.19)
+api [start [<address>[:<port>] | :<port>] [--key] | stop]
+                                  # local HTTP API: status / start / stop (§5.21, docs/api.md)
 
 keys [<provider>] [<filter>]      # table: ref, class (secret/private/public/cert/data), algorithm
                                   # (incl. generic, `-` for data, `other` for unmodelled types),
@@ -7123,6 +7136,19 @@ build-specific source paths and line numbers (§11 D11).
 | ECDSA | `Signer::new(md, &pkey)` → DER, converted to canonical r‖s (`r2-core::der`: `Sequence { r: UintRef, s: UintRef }`, identical to OpenSSL `EcdsaSig` and pyca `encode_dss_signature`) | prefer `Mechanism::EcdsaSha{1,224,256,384,512}` (token hashes) → r‖s native; tokens with only bare `CKM_ECDSA` (`Mechanism::Ecdsa`): hash locally, sign the digest | canonical format r‖s everywhere (§4.6); conversion at the provider boundary only. SoftHSM 2.6.1 has no `CKM_ECDSA_SHA*` (hash-locally path); 2.7.0 has them |
 | EDDSA | `Signer::new_without_digest(&pkey)` + `sign_oneshot_to_vec(data)` (pure; streaming `update` is unsupported by OpenSSL for EdDSA); verify `verify_oneshot` | `CKM_EDDSA` [S]: `Mechanism::Eddsa(EddsaParams::new(EddsaSignatureScheme::Pure))` (NULL params) for Ed25519, `EddsaSignatureScheme::Ed448(&[])` (`CK_EDDSA_PARAMS { phFlag = 0, empty context }`) for Ed448; **[U]** old SoftHSM (2.5.x) exposed a vendor-defined id — the advisory probe ids `0x80000C03`, `0x80000C02` (Thales/SafeNet Luna `CKM_EDDSA`/`CKM_EDDSA_NACL`) map to `EDDSA` only when the token lists them (no specific vendor constant is specced; absent → op hidden), invoked through `VendorDefinedMechanism` | raw signatures both sides (64 B Ed25519 / 114 B Ed448; RFC 8032 KATs byte-identical, S0) |
 
+**`prehashed` (r2 addition, §11 D40).** RSA-PKCS1, RSA-PSS and ECDSA (rows 19–22 and
+25–26 of §4.6.6) take the optional BOOL parameter `prehashed` (default false), on sign and
+on verify. When true, the payload is the digest itself: its length must be that of the
+`hash` parameter (`params::check_prehashed`, a Param error otherwise) and no provider
+hashes it. Memory: `PkeyCtx` `sign`/`verify` over the digest with `set_signature_md(hash)`
+(RSA; PSS also `set_rsa_mgf1_md` and the salt length) or with no digest setting (ECDSA).
+PKCS#11: always the bare mechanism, never a combined one: `CKM_RSA_PKCS` over the
+DigestInfo of the digest, `CKM_RSA_PKCS_PSS` (same `PkcsPssParams`) over the digest,
+`CKM_ECDSA` over the digest; a token that lacks the bare mechanism refuses with
+UnsupportedOperation. A prehashed signature is byte-compatible with one made over the
+message with the same parameters, so either side may hash. EdDSA and the MACs have no
+such parameter (Ed25519 signs the message; a prehash variant would be another algorithm).
+
 MAC verify on providers lacking `C_Verify` for the CKM: compute the MAC and compare with
 `r2_core::ct_eq` (`a.len() == b.len() && openssl::memcmp::eq(a, b)` — constant-time;
 `memcmp::eq` alone panics on a length mismatch, unlike `hmac.compare_digest`), same result
@@ -7714,6 +7740,87 @@ the multi-match `matches` table: UnsupportedOperation `delete refused: provider 
 is protected`, hint `set protected: false on this provider in r2.yaml to allow destructive
 actions`. The `providers` table gains a last column `protected` (`yes`/`no`).
 
+### 5.21 Local HTTP API (r2 addition, §11 D39)
+
+Other programs (first: enctree) list keys, sign and verify through a small HTTP API that
+the operator starts in the console. The client contract is `docs/api.md`; this section
+states what r2 guarantees. User decisions 2026-12-18/19.
+
+**Lifetime.** The API is off when r2 starts and nothing in `r2.yaml` starts it. `api
+start` binds a listener, `api stop` and leaving the REPL close it, `api` shows its state
+(`commands/api.rs`, usage `api [start [<address>[:<port>] | :<port>] [--key] | stop]`,
+flag `--key`; completion: `start`, `stop`, and `--key` after `start`). The default address
+is `127.0.0.1:7272`. An address is an IP address of this machine with an optional port,
+`:<port>`, or `localhost[:<port>]`; other names are not resolved (Param `address`). A
+second `api start` is refused until `api stop`.
+
+**No thread.** The listener is non-blocking and is polled on the REPL thread from the
+command editor's idle callback (every 100 ms while r2 waits at its prompt, §5.19), at most
+4 connections per tick. Requests are therefore answered between the operator's commands,
+never during one and never while r2 waits at one of its own questions; until then they
+wait in the listen backlog. `api start` needs that editor: without a terminal (PlainIo) it
+is refused with UnsupportedOperation `the API needs an interactive terminal`, and when the
+line editor degrades to plain input (§4.9.7) a running API is stopped and the degradation
+warning says so. Handlers never call `ctx.io` (the editor is reading on it) and run inside
+`catch_unwind`.
+
+**Access.** Protocol: HTTP/1.1 without TLS (user decision: kept simple in this
+iteration). A request carrying an `Origin` header is refused (403). An **API key** (32
+bytes from `r2_core::crypto::random_bytes`, lower-case hex, new at every `api start`,
+printed once by `api start` and never logged) is required when the bind address is not
+loopback, or when `--key` asks for one; clients send `Authorization: Bearer <key>`, compared
+with `ct_eq` (401 otherwise). On a non-loopback address `api start` also prints `warning:
+plain HTTP — the key, the data and the signatures cross the network unencrypted`. Without
+a key the `Host` header must be an IP address or `localhost` (403 otherwise), which stops
+a web page that points a DNS name of its own at the loopback address.
+
+**Scope.** Every provider that is logged in at the time of a request is reachable (no
+per-provider switch, no label allowlist, no per-request approval: user decisions). The
+API never logs in, never prompts (a missing mechanism parameter is a Param error) and
+has no endpoint that creates, changes, exports or deletes an object.
+
+**HTTP subset** (`r2_console::api::http`, own code over `std::net`): one request per
+connection, `Connection: close` on every answer, JSON bodies, `Content-Length` only (a
+`Transfer-Encoding` → 501), `Expect: 100-continue` answered, headers ≤ 16 KiB, body ≤
+1 MiB, 2 s socket timeouts and 5 s per request.
+
+**Endpoints** (`r2_console::api::handlers`):
+
+- `GET /v1/keys[?provider=<name>][&filter=<text>]` — the `keys` listing (§5.1, §5.19:
+  from a usable key cache, starting its load when needed, else live; logged-out providers
+  are skipped and named): `{count, keys: [{ref, provider, label, id, class, algorithm,
+  size_bits, curve, exportable, public_key}], providers: [{name, complete}],
+  not_logged_in}`. `ref` is the `display_refs` text, `complete` is false while a cache is
+  loading or partial. `public_key` is the base64 DER SubjectPublicKeyInfo
+  (`keyexport::public_spki`) of a public key or certificate object, and for a private key
+  that of the listed public key, else certificate, with its id (without an id: its label)
+  on the same provider; it is read once per object, only for the returned rows, never by
+  exporting a private key, and is null when absent, unreadable or with `public_keys=false`.
+- `POST /v1/sign` — body `{key, data, mechanism?, params?, encoding?}`. `key` is a key
+  reference (§4.3) resolved by `ProviderRegistry::resolve_ref` (an ambiguous reference is
+  an error, never a silent pick); `mechanism` is a cli name resolved by `resolve_cli`, and
+  may be omitted when exactly one sign operation is available for the key; `params` go
+  through `ParamResolver` over an IO that never prompts; `encoding` is `base64` (default)
+  or `hex` and applies to `data` and to the answer's `signature`. Answer `{key, mechanism,
+  encoding, signature}`. As in the console, the provider hashes `data` itself, unless the
+  mechanism's `prehashed` parameter says `data` is the digest (§5.9).
+- `POST /v1/verify` — the same body plus `signature`; a private-key or bare key-pair
+  reference verifies with its public half (`public_half_for_verify`, §5.1). Answer `{key,
+  mechanism, valid}`; a signature that does not verify is `200` with `valid: false`.
+
+**Errors** are `{"error": {"kind", "message", "hint"}}` (+ `candidates` for AmbiguousKey,
+`param` for Param) with the status of the kind: Param, Generic, Parse, Codec, KeyLookup,
+UnknownOperation, UnsupportedOperation → 400; ProviderNotFound, KeyNotFound → 404;
+AmbiguousKey, AuthRequired → 409; everything else → 500; the API's own refusals use 401,
+403, 404, 405, 408, 413, 415, 431 and 501 (table in `docs/api.md`).
+
+**Console.** Each request prints one line above the prompt through the editor's external
+printer and logs it at INFO (target `r2::api`): `api: <peer address> <what> — <outcome>`,
+with `<what>` = `keys`, `sign <ref>`, `verify <ref>`, `<METHOD> <path>` or `request`, and
+`<outcome>` = `ok`, `valid`, `INVALID` or `refused (<status>): <message>`. Text that comes
+from the client is cut to 80 characters and its control characters are replaced before it
+is printed. Data, signatures and the API key are never logged.
+
 ## 6. Non-functional requirements
 
 - **Single-threaded invariant**: every cryptoki call happens on the REPL thread. PKCS#11
@@ -7729,6 +7836,7 @@ actions`. The `providers` table gains a last column `protected` (`yes`/`no`).
   holds only a `Send` job built on the REPL thread, its `Arc<LoadShared>` and a read-only
   PKCS#11 session it opens itself on its own RawFns handle; it never touches a provider,
   the registry or the IO. Its results are merged on the REPL thread.
+  The local HTTP API (§5.21) adds no thread: its listener is polled on the REPL thread.
 - **Spinner** (an r2 addition, §11 D10; c2 §6 specified a `rich.status` spinner that c2
   never shipped): long HSM calls run inside `LineIo::busy(msg, f)`, which shows an
   indicatif spinner only in TerminalIo and only when stderr is a terminal. Draw target
@@ -9346,6 +9454,43 @@ one OpenSSL's `X509` decoder accepts). Verified by R6 x509build tests
   input rules); r2-pkcs11 `tests::kwp::*` (selection by list + flags, Luna-only vendor id,
   the vectors through FakeBackend) and `softhsm_crypto::softhsm_kwp_follows_the_mechanism_list_and_flags`;
   r2-cli `e2e_kwp::*`; r2-ops `builtin_table_matches_the_spec_row_by_row`.
+
+**D39 — Local HTTP API: `api start`, list keys, sign, verify (r2 addition; user decisions 2026-12-18/19).**
+- *Description*: c2@408d6f2 had no way for another program to use the keys an operator
+  unlocked. r2 adds the `api` command and a plain-HTTP API with three endpoints (`GET
+  /v1/keys`, `POST /v1/sign`, `POST /v1/verify`), §5.21, documented for clients in
+  `docs/api.md`. It is off until `api start`, binds loopback port 7272 by default, and
+  requires a generated API key on any other address (or with `--key`).
+  §4 changes (§4.11; affected merged loops: R7, additions only, no signature changed): new
+  third-party dependency `serde_json` and the existing `hex` and `base64` for r2-console
+  (§4.1.2, §4.1.4); new modules `r2_console::api` (+ `api::http`, `api::handlers`) and
+  `commands/api.rs`; `run_repl` installs the context and stops the API on exit; the
+  command editor's idle callback calls `api::service`. No new crate edge, `unsafe` site or
+  thread.
+- *Reason*: enctree needs signatures from keys held in an HSM while the operator keeps the
+  login, and both programs must also run on Windows, where a loopback socket is the
+  simplest shared transport.
+- *Verified by*: r2-console `tests::api_cmd::*` (the command, the checks before routing,
+  the three endpoints over a loopback socket with the memory provider, the HTTP subset).
+
+**D40 — `prehashed`: sign and verify a digest the caller computed (r2 addition; user decision 2026-12-19).**
+- *Description*: c2@408d6f2 always hashed the payload of RSA-PKCS1, RSA-PSS and ECDSA
+  itself. r2 adds the optional BOOL parameter `prehashed` (default false) to
+  `rsa.sign.pkcs1`, `rsa.sign.pss`, `ec.sign.ecdsa` and their verify mirrors: when true the
+  payload is the digest of the `hash` parameter and is signed or verified as it is, in the
+  console (`sign k ecdsa prehashed=yes <digest>`) and in the HTTP API (§5.9, §5.21).
+  §4 changes (§4.11; affected merged loops: R1, R3, R4, R5b — additions only, no signature
+  changed): `r2_core::params::{param_bool, check_prehashed}` (§4.4); the PREHASHED param
+  list on rows 19–22 and 25–26 (§4.6.6), built by `model::build::{flag, prehashed}`.
+  No new dependency, crate edge or `unsafe` site.
+- *Reason*: a client such as enctree may hold only the hash of what it signs, or sign
+  content too large to send; a prehashed signature is the same signature.
+- *Verified by*: r2-memory `memory_prehashed::*` (every hash, both directions, OpenSSL
+  cross-check, digest length errors); r2-pkcs11 `tests::verbs::
+  prehashed_signs_the_digest_with_the_bare_mechanism` and, on SoftHSM,
+  `softhsm_prehashed_signatures_are_signatures_over_the_message`; r2-console
+  `tests::api_cmd::a_digest_is_signed_as_it_is_with_prehashed`; r2-ops `ops_model` /
+  `params` (table rows, default).
 
 **Resolved without deviation** (recorded so they are not mistaken for gaps):
 

@@ -544,7 +544,9 @@ fn test_resolved_dict_covers_every_declared_param() {
         .map(|p| p.name.as_str())
         .collect();
     assert_eq!(keys, declared);
-    assert_eq!(keys, BTreeSet::from(["hash", "mgf_hash"]));
+    // prehashed (r2 addition, §5.9) defaults to false
+    assert_eq!(keys, BTreeSet::from(["hash", "mgf_hash", "prehashed"]));
+    assert_eq!(values.get("prehashed"), Some(&ParamValue::Bool(false)));
     let values = resolve(&registry, &ScriptedIo::empty(), pss, &[("salt_len", "-1")]).unwrap();
     let all: BTreeSet<&str> = pss.params.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(
