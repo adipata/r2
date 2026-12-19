@@ -112,6 +112,19 @@ r2> cache                          # state of each provider's cache
 r2> cache prodhsm                  # (re)load it in the background
 ```
 
+Other programs can use the keys you unlocked through a local HTTP API (list keys, sign,
+verify). It is off until you start it, listens on `127.0.0.1:7272` by default, and asks
+clients for a generated API key on any other address. Requests are answered while r2 waits
+at its prompt, and each one shows a line above it. The API for client authors is in
+[docs/api.md](docs/api.md):
+
+```text
+r2> api start                      # this machine only, no API key
+r2> api start 0.0.0.0              # all interfaces; prints the API key clients must send
+r2> api                            # address, key or not, requests answered
+r2> api stop
+```
+
 Keys on PKCS#11 tokens go through a checklist template editor before creation — defaults
 are conservative (sensitive, non-extractable); flip rows deliberately. On a terminal it is
 an inline panel: ↑/↓ move, Space toggles a checkbox or edits a value (hex for bytes such as
