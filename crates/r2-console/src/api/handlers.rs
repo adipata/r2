@@ -2,6 +2,7 @@
 // `POST /v1/verify`, and the checks every request passes first. Handlers never prompt,
 // never log in and never print: they turn a request into a JSON answer plus the one line
 // the console shows for it.
+use std::collections::HashMap;
 use std::net::IpAddr;
 
 use base64::Engine as _;
@@ -9,7 +10,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use indexmap::IndexMap;
 use r2_core::error::{ConsoleError, ErrorKind};
 use r2_core::io::{ConsoleIo, Renderable};
-use r2_core::keys::{KeyInfo, display_refs};
+use r2_core::keys::{KeyClass, KeyInfo, display_refs};
 use r2_core::params::{ParamSpec, Verb};
 use r2_ops::{OperationSpec, ParamResolver};
 use r2_provider::cache::CacheState;
@@ -157,8 +158,45 @@ fn gate(key: Option<&str>, request: &Request) -> Option<Response> {
 // GET /v1/keys
 // ---------------------------------------------------------------------------------------
 
-fn key_json(reference: &str, info: &KeyInfo) -> Value {
+/// The DER SubjectPublicKeyInfo of a public key or certificate object, read from its
+/// provider; None when it cannot be read (the listing never fails for it).
+fn object_spki(ctx: &AppContext, info: &KeyInfo) -> Option<Vec<u8>> {
+    let provider = ctx.providers.get(&info.key_ref.provider).ok()?;
+    match info.key_class {
+        KeyClass::Public | KeyClass::Certificate => {
+            r2_services::keyexport::public_spki(provider.as_ref(), info).ok()
+        }
+        _ => None,
+    }
+}
+
+/// The listed object that carries the public key of `info`: the object itself (public key,
+/// certificate), or for a private key the public key, else the certificate, of the same
+/// provider with its id (or, without an id, its label). Found in the listing: no token
+/// search, and a private key is never exported for it.
+fn public_source(infos: &[KeyInfo], info: &KeyInfo) -> Option<usize> {
+    let same = |other: &KeyInfo, class: KeyClass| {
+        other.key_class == class
+            && other.key_ref.provider == info.key_ref.provider
+            && match &info.key_ref.key_id {
+                Some(id) => other.key_ref.key_id.as_ref() == Some(id),
+                None => other.key_ref.key_id.is_none() && other.key_ref.label == info.key_ref.label,
+            }
+    };
+    match info.key_class {
+        KeyClass::Public | KeyClass::Certificate => {
+            infos.iter().position(|other| std::ptr::eq(other, info))
+        }
+        KeyClass::Private => [KeyClass::Public, KeyClass::Certificate]
+            .into_iter()
+            .find_map(|class| infos.iter().position(|other| same(other, class))),
+        _ => None,
+    }
+}
+
+fn key_json(reference: &str, info: &KeyInfo, public_key: Option<&[u8]>) -> Value {
     json!({
+        "public_key": public_key.map(|spki| BASE64.encode(spki)),
         "ref": reference,
         "provider": info.key_ref.provider,
         "label": info.key_ref.label,
@@ -221,16 +259,28 @@ fn keys(ctx: &AppContext, request: &Request) -> r2_core::Result<Value> {
         .query("filter")
         .filter(|filter| !filter.is_empty())
         .map(str::to_lowercase);
-    let rows: Vec<Value> = display_refs(&infos)
-        .iter()
-        .zip(infos.iter())
-        .filter(|(reference, _)| {
-            needle
-                .as_ref()
-                .is_none_or(|needle| reference.to_lowercase().contains(needle))
-        })
-        .map(|(reference, info)| key_json(reference, info))
-        .collect();
+    let with_public = !request
+        .query("public_keys")
+        .is_some_and(|value| matches!(value, "false" | "no" | "0"));
+    // each public key is read once, and only for the rows that are returned
+    let mut spkis: HashMap<usize, Option<Vec<u8>>> = HashMap::new();
+    let mut rows: Vec<Value> = Vec::new();
+    for (reference, info) in display_refs(&infos).iter().zip(infos.iter()) {
+        if needle
+            .as_ref()
+            .is_some_and(|needle| !reference.to_lowercase().contains(needle))
+        {
+            continue;
+        }
+        let source = with_public.then(|| public_source(&infos, info)).flatten();
+        let spki = source.and_then(|at| {
+            spkis
+                .entry(at)
+                .or_insert_with(|| object_spki(ctx, &infos[at]))
+                .as_deref()
+        });
+        rows.push(key_json(reference, info, spki));
+    }
     Ok(json!({
         "count": rows.len(),
         "keys": rows,

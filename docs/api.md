@@ -150,12 +150,13 @@ A signature that does not verify is **not** an error: `POST /v1/verify` answers 
 Lists the keys, certificates and data objects of the logged-in providers. It is the
 console's `keys` command.
 
-Query parameters (both optional):
+Query parameters (all optional):
 
 | Parameter | Meaning |
 |---|---|
 | `provider` | List only this provider. Unknown: `404 provider_not_found`. Logged out: `409 not_logged_in`. |
 | `filter` | Keep only objects whose `ref` contains this text, ignoring case. |
+| `public_keys` | `false` leaves the public keys out (`public_key` is then always `null`). r2 reads each public key from its provider, so on a token with very many objects a list without them is faster. |
 
 ```
 GET /v1/keys?provider=prodhsm&filter=ca HTTP/1.1
@@ -175,7 +176,8 @@ Host: 127.0.0.1:7272
       "algorithm": "ec",
       "size_bits": null,
       "curve": "p256",
-      "exportable": false
+      "exportable": false,
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE…"
     },
     {
       "ref": "prodhsm:ca-key:pub",
@@ -186,7 +188,8 @@ Host: 127.0.0.1:7272
       "algorithm": "ec",
       "size_bits": null,
       "curve": "p256",
-      "exportable": true
+      "exportable": true,
+      "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE…"
     }
   ],
   "providers": [
@@ -208,11 +211,16 @@ Host: 127.0.0.1:7272
 | `keys[].size_bits` | number or null | AES and generic key size, RSA modulus size. `null` for EC keys. |
 | `keys[].curve` | string or null | `p256`, `p384`, `p521`, `ed25519`, `ed448`, `x25519`, `x448`, or another curve name. `null` when the key has no curve. |
 | `keys[].exportable` | boolean | Whether the key value can leave the provider in clear. |
+| `keys[].public_key` | string or null | The public key as a DER `SubjectPublicKeyInfo`, always in base64 (standard alphabet, with padding). Present on public keys, on certificates (the key inside the certificate) and on private keys that have a public key or certificate with the same id (or, without an id, the same label) on the same provider. `null` for secret keys and data objects, for a private key stored alone, when the provider could not read it, and with `public_keys=false`. |
 | `providers[]` | array | The providers that were listed. `complete` is `false` while r2 is still reading a large token's objects in the background: the list then holds what was read so far, and a later request returns more. |
 | `not_logged_in` | array of strings | Providers that were left out because the operator has not logged in to them. Always empty when `provider` is given. |
 
 A key pair appears as two entries, `…:priv` and `…:pub`, and a certificate with the same
 label as a third, `…:cert`. Objects are listed in provider order.
+
+`public_key` lets a client check a new signature itself and find the r2 key that belongs
+to a certificate it has open: compare the certificate's `subjectPublicKeyInfo` bytes with
+`public_key`. The entries of one key pair carry the same value.
 
 ## `POST /v1/sign`
 

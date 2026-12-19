@@ -7789,8 +7789,13 @@ connection, `Connection: close` on every answer, JSON bodies, `Content-Length` o
 - `GET /v1/keys[?provider=<name>][&filter=<text>]` — the `keys` listing (§5.1, §5.19:
   from a usable key cache, starting its load when needed, else live; logged-out providers
   are skipped and named): `{count, keys: [{ref, provider, label, id, class, algorithm,
-  size_bits, curve, exportable}], providers: [{name, complete}], not_logged_in}`. `ref` is
-  the `display_refs` text, `complete` is false while a cache is loading or partial.
+  size_bits, curve, exportable, public_key}], providers: [{name, complete}],
+  not_logged_in}`. `ref` is the `display_refs` text, `complete` is false while a cache is
+  loading or partial. `public_key` is the base64 DER SubjectPublicKeyInfo
+  (`keyexport::public_spki`) of a public key or certificate object, and for a private key
+  that of the listed public key, else certificate, with its id (without an id: its label)
+  on the same provider; it is read once per object, only for the returned rows, never by
+  exporting a private key, and is null when absent, unreadable or with `public_keys=false`.
 - `POST /v1/sign` — body `{key, data, mechanism?, params?, encoding?}`. `key` is a key
   reference (§4.3) resolved by `ProviderRegistry::resolve_ref` (an ambiguous reference is
   an error, never a silent pick); `mechanism` is a cli name resolved by `resolve_cli`, and

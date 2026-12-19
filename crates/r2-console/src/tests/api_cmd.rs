@@ -239,14 +239,39 @@ fn keys_lists_what_the_keys_command_lists() {
             "mem:pair:pub"
         ]
     );
+    // the public key (SPKI DER, base64): a private key carries its public half's
+    let spki = answer.body["keys"][1]["public_key"].as_str().unwrap();
+    {
+        use base64::Engine as _;
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(spki)
+            .unwrap();
+        assert_eq!(der[0], 0x30);
+        assert_eq!(der.len(), 91); // a P-256 SubjectPublicKeyInfo
+    }
     assert_eq!(
         answer.body["keys"][0],
         json!({
             "ref": "mem:sig:priv", "provider": "mem", "label": "sig", "id": null,
             "class": "private", "algorithm": "ec", "size_bits": null, "curve": "p256",
-            "exportable": true,
+            "exportable": true, "public_key": spki,
         })
     );
+    assert_ne!(answer.body["keys"][2]["public_key"], json!(spki));
+    assert_eq!(
+        answer.body["keys"][2]["public_key"],
+        answer.body["keys"][3]["public_key"]
+    );
+    // also when the filter leaves the public half out of the answer
+    let private_only = get(addr, "/v1/keys?filter=sig:priv");
+    assert_eq!(private_only.body["count"], 1);
+    assert_eq!(private_only.body["keys"][0]["public_key"], json!(spki));
+    let without = get(addr, "/v1/keys?public_keys=false");
+    assert_eq!(without.body["keys"][1]["public_key"], Value::Null);
+    // a secret key has none
+    run_line(&ctx, "generate mem aes size=128 --label k").unwrap();
+    let secret = get(addr, "/v1/keys?filter=mem:k");
+    assert_eq!(secret.body["keys"][0]["public_key"], Value::Null);
     assert_eq!(answer.body["keys"][2]["size_bits"], 2048);
     assert_eq!(answer.body["keys"][2]["algorithm"], "rsa");
 
