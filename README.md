@@ -52,6 +52,7 @@ r2> encrypt mem:demo kwp --in rsa-key.p8 --out rsa-key.kwp --outformat raw   # A
 r2> decrypt mem:demo kwp --in rsa-key.kwp          # unwrap; hex, base64 or a file
 r2> generate mem generic size=256 --label mac     # CKK_GENERIC_SECRET (HMAC key)
 r2> sign mem:mac hmac hash=sha256 deadbeef
+r2> sign hsm:ca ecdsa prehashed=yes 0x2cf24d…9824   # sign a SHA-256 digest you computed
 r2> random mem 32                                 # 32 bytes from the provider's RNG
 r2> load mem data 48656c6c6f --label note        # CKO_DATA: opaque bytes
 r2> load mem --file server.pem --format cert --label srv   # X.509 certificate

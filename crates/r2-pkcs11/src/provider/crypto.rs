@@ -571,12 +571,17 @@ impl Pkcs11Provider {
             mechanism::AES_GMAC => self.gmac(handle, params, data),
             mechanism::RSA_PKCS1 => {
                 let hash_name = mechs::check_hash(param_str(params, "hash", "sha256")?, "hash")?;
+                let prehashed = mechs::prehashed(params, hash_name, data)?;
                 let combined = mechs::combined_rsa_pkcs(hash_name).unwrap_or_default();
-                if let Some(code) = self.listed_code(combined) {
+                if !prehashed && let Some(code) = self.listed_code(combined) {
                     return Ok(backend.sign(&mechs::simple(code, None), handle, data)?);
                 }
                 let ckm = self.require_code("CKM_RSA_PKCS", name)?;
-                let info = mechs::digest_info(hash_name, data)?;
+                let info = if prehashed {
+                    mechs::digest_info_of(hash_name, data)
+                } else {
+                    mechs::digest_info(hash_name, data)?
+                };
                 Ok(backend.sign(&mechs::simple(ckm, None), handle, &info)?)
             }
             mechanism::RSA_PSS => {
@@ -590,12 +595,17 @@ impl Pkcs11Provider {
             }
             mechanism::ECDSA => {
                 let hash_name = mechs::check_hash(param_str(params, "hash", "sha256")?, "hash")?;
+                let prehashed = mechs::prehashed(params, hash_name, data)?;
                 let combined = mechs::combined_ecdsa(hash_name).unwrap_or_default();
-                if let Some(code) = self.listed_code(combined) {
+                if !prehashed && let Some(code) = self.listed_code(combined) {
                     return Ok(backend.sign(&mechs::simple(code, None), handle, data)?);
                 }
                 let ckm = self.require_code("CKM_ECDSA", name)?;
-                let digest = mechs::digest(hash_name, data)?;
+                let digest = if prehashed {
+                    data.to_vec()
+                } else {
+                    mechs::digest(hash_name, data)?
+                };
                 Ok(backend.sign(&mechs::simple(ckm, None), handle, &digest)?)
             }
             mechanism::EDDSA => {
@@ -661,18 +671,22 @@ impl Pkcs11Provider {
         if salt_len < 0 {
             return Err(ConsoleError::param("salt_len must be >= -1", "salt_len").into());
         }
+        // §5.9 prehashed: the bare mechanism takes the digest as it is
+        let prehashed = mechs::prehashed(params, hash_name, data)?;
         let combined = mechs::combined_rsa_pss(hash_name).unwrap_or_default();
-        if let Some(code) = self.listed_code(combined) {
+        if !prehashed && let Some(code) = self.listed_code(combined) {
             return Ok((
                 mechs::pss(code, hash_name, mgf_hash, salt_len)?,
                 data.to_vec(),
             ));
         }
         let bare = self.require_code("CKM_RSA_PKCS_PSS", "RSA-PSS")?;
-        Ok((
-            mechs::pss(bare, hash_name, mgf_hash, salt_len)?,
-            mechs::digest(hash_name, data)?,
-        ))
+        let payload = if prehashed {
+            data.to_vec()
+        } else {
+            mechs::digest(hash_name, data)?
+        };
+        Ok((mechs::pss(bare, hash_name, mgf_hash, salt_len)?, payload))
     }
 
     /// c2 `_do_verify`: MACs recompute + constant-time compare; everything else C_Verify
@@ -701,8 +715,9 @@ impl Pkcs11Provider {
         match name {
             mechanism::RSA_PKCS1 => {
                 let hash_name = mechs::check_hash(param_str(params, "hash", "sha256")?, "hash")?;
+                let prehashed = mechs::prehashed(params, hash_name, data)?;
                 let combined = mechs::combined_rsa_pkcs(hash_name).unwrap_or_default();
-                if let Some(code) = self.listed_code(combined) {
+                if !prehashed && let Some(code) = self.listed_code(combined) {
                     return Ok(backend.verify(
                         &mechs::simple(code, None),
                         handle,
@@ -711,7 +726,11 @@ impl Pkcs11Provider {
                     )?);
                 }
                 let ckm = self.require_code("CKM_RSA_PKCS", name)?;
-                let info = mechs::digest_info(hash_name, data)?;
+                let info = if prehashed {
+                    mechs::digest_info_of(hash_name, data)
+                } else {
+                    mechs::digest_info(hash_name, data)?
+                };
                 Ok(backend.verify(&mechs::simple(ckm, None), handle, &info, signature)?)
             }
             mechanism::RSA_PSS => {
@@ -725,8 +744,9 @@ impl Pkcs11Provider {
             }
             mechanism::ECDSA => {
                 let hash_name = mechs::check_hash(param_str(params, "hash", "sha256")?, "hash")?;
+                let prehashed = mechs::prehashed(params, hash_name, data)?;
                 let combined = mechs::combined_ecdsa(hash_name).unwrap_or_default();
-                if let Some(code) = self.listed_code(combined) {
+                if !prehashed && let Some(code) = self.listed_code(combined) {
                     return Ok(backend.verify(
                         &mechs::simple(code, None),
                         handle,
@@ -735,7 +755,11 @@ impl Pkcs11Provider {
                     )?);
                 }
                 let ckm = self.require_code("CKM_ECDSA", name)?;
-                let digest = mechs::digest(hash_name, data)?;
+                let digest = if prehashed {
+                    data.to_vec()
+                } else {
+                    mechs::digest(hash_name, data)?
+                };
                 Ok(backend.verify(&mechs::simple(ckm, None), handle, &digest, signature)?)
             }
             mechanism::EDDSA => {

@@ -170,6 +170,20 @@ pub(crate) mod build {
             .choices(choices)
     }
 
+    /// Optional BOOL param with a default.
+    pub(crate) fn flag(name: &str, prompt: &str, default: bool) -> ParamSpec {
+        ParamSpec::new(name, ParamKind::Bool, prompt).optional(Some(ParamValue::Bool(default)))
+    }
+
+    /// The `prehashed` param of the hashing signature mechanisms (r2 addition, §5.9).
+    pub(crate) fn prehashed() -> ParamSpec {
+        flag(
+            "prehashed",
+            "Data is already the digest (true = sign it as is)",
+            false,
+        )
+    }
+
     /// Optional INT param; `None` = c2's `default=None` (absent when not given).
     pub(crate) fn int(name: &str, prompt: &str, default: Option<i64>) -> ParamSpec {
         ParamSpec::new(name, ParamKind::Int, prompt).optional(default.map(ParamValue::Int))

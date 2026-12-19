@@ -407,6 +407,86 @@ fn softhsm_ecdsa_sign_verify_and_openssl_crosscheck() {
     provider.shutdown().unwrap();
 }
 
+/// §5.9 `prehashed` (r2 addition): a digest signed as it is verifies as a signature over
+/// the message, on the token and with OpenSSL, for RSA PKCS#1 v1.5, RSA-PSS and ECDSA.
+#[test]
+fn softhsm_prehashed_signatures_are_signatures_over_the_message() {
+    let _lock = r2_testkit::global_state_lock();
+    let provider = logged_in();
+    let rsa_label = unique_label();
+    let rsa = generate(
+        &provider,
+        KeyAlgorithm::Rsa,
+        Some(2048),
+        None,
+        &rsa_label,
+        session_template(&["CKA_SIGN"]),
+    );
+    let rsa_public = public_of(&provider, &rsa_label);
+    let ec_label = unique_label();
+    let ec = generate(
+        &provider,
+        KeyAlgorithm::Ec,
+        None,
+        Some(Curve::P256),
+        &ec_label,
+        session_template(&["CKA_SIGN"]),
+    );
+    let ec_public = public_of(&provider, &ec_label);
+    let data = b"hashed by the caller";
+    let yes = || ParamValue::Bool(true);
+    for hash in ["sha256", "sha384", "sha512"] {
+        let digest = openssl::hash::hash(digest_of(hash), data).unwrap().to_vec();
+        for (name, private, public) in [
+            ("RSA-PKCS1", &rsa, &rsa_public),
+            ("RSA-PSS", &rsa, &rsa_public),
+            ("ECDSA", &ec, &ec_public),
+        ] {
+            let plain = mech(name, vec![("hash", e(hash))]);
+            let pre = mech(name, vec![("hash", e(hash)), ("prehashed", yes())]);
+            let signature = provider.sign(private, &pre, &digest).unwrap();
+            assert!(
+                provider.verify(public, &plain, data, &signature).unwrap(),
+                "{name} {hash}"
+            );
+            assert!(
+                provider.verify(public, &pre, &digest, &signature).unwrap(),
+                "{name} {hash}"
+            );
+            assert!(
+                !provider
+                    .verify(public, &plain, b"another message", &signature)
+                    .unwrap(),
+                "{name} {hash}"
+            );
+            // the other way: a signature over the message verifies over the digest
+            let hashed = provider.sign(private, &plain, data).unwrap();
+            assert!(
+                provider.verify(public, &pre, &digest, &hashed).unwrap(),
+                "{name} {hash}"
+            );
+        }
+        // OpenSSL accepts the prehashed signatures over the message
+        let pre = mech("RSA-PKCS1", vec![("hash", e(hash)), ("prehashed", yes())]);
+        let signature = provider.sign(&rsa, &pre, &digest).unwrap();
+        let pkey = public_pkey(&provider, &rsa_public);
+        let mut verifier = Verifier::new(digest_of(hash), &pkey).unwrap();
+        verifier.update(data).unwrap();
+        assert!(verifier.verify(&signature).unwrap(), "{hash}");
+        let pre = mech("ECDSA", vec![("hash", e(hash)), ("prehashed", yes())]);
+        let signature = provider.sign(&ec, &pre, &digest).unwrap();
+        let der = r2_core::der::ecdsa_rs_to_der(&signature).unwrap();
+        let pkey = public_pkey(&provider, &ec_public);
+        let mut verifier = Verifier::new(digest_of(hash), &pkey).unwrap();
+        verifier.update(data).unwrap();
+        assert!(verifier.verify(&der).unwrap(), "{hash}");
+    }
+    let pre = mech("ECDSA", vec![("prehashed", yes())]);
+    let err = provider.sign(&ec, &pre, data).unwrap_err();
+    assert_eq!(err.param_name(), Some("prehashed"));
+    provider.shutdown().unwrap();
+}
+
 #[test]
 fn softhsm_wrap_unwrap_round_trip() {
     let _lock = r2_testkit::global_state_lock();

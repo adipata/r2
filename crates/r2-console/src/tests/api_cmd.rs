@@ -346,6 +346,76 @@ fn hex_encoding_and_mechanism_parameters() {
 }
 
 #[test]
+fn a_digest_is_signed_as_it_is_with_prehashed() {
+    let (ctx, io) = console();
+    let addr = started(&ctx, "api start :0");
+    // SHA-256("hello")
+    let digest = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+    for (key, mechanism) in [
+        ("mem:sig", "ecdsa"),
+        ("mem:pair", "pkcs1"),
+        ("mem:pair", "pss"),
+    ] {
+        let signed = post(
+            addr,
+            "/v1/sign",
+            &json!({"key": key, "mechanism": mechanism, "encoding": "hex", "data": digest,
+                    "params": {"hash": "sha256", "prehashed": true}}),
+        );
+        assert_eq!(signed.status, 200, "{mechanism}: {}", signed.body);
+        let signature = signed.body["signature"].as_str().unwrap();
+        // it verifies as a signature over the message, and over the digest
+        let message = post(
+            addr,
+            "/v1/verify",
+            &json!({"key": key, "mechanism": mechanism, "encoding": "hex",
+                    "data": "68656c6c6f", "signature": signature}),
+        );
+        assert_eq!(message.body["valid"], true, "{mechanism}: {}", message.body);
+        let prehashed = post(
+            addr,
+            "/v1/verify",
+            &json!({"key": key, "mechanism": mechanism, "encoding": "hex", "data": digest,
+                    "signature": signature, "params": {"prehashed": "yes"}}),
+        );
+        assert_eq!(
+            prehashed.body["valid"], true,
+            "{mechanism}: {}",
+            prehashed.body
+        );
+        // the console's verify takes the same parameter
+        run_line(
+            &ctx,
+            &format!("verify {key} {mechanism} prehashed=yes 0x{digest} --sig 0x{signature}"),
+        )
+        .unwrap();
+        assert!(io.output().last().unwrap().contains("signature VALID"));
+    }
+    // the message itself is not a digest
+    let wrong = post(
+        addr,
+        "/v1/sign",
+        &json!({"key": "mem:sig", "data": "aGVsbG8=", "params": {"prehashed": true}}),
+    );
+    assert_eq!(wrong.status, 400, "{}", wrong.body);
+    assert_eq!(wrong.body["error"]["kind"], "param");
+    assert_eq!(wrong.body["error"]["param"], "prehashed");
+    assert_eq!(
+        wrong.body["error"]["message"],
+        "prehashed data must be a sha256 digest (32 bytes), got 5 bytes"
+    );
+    // Ed25519 and MACs have no such parameter
+    run_line(&ctx, "generate mem ec curve=ed25519 --label ed").unwrap();
+    let ed = post(
+        addr,
+        "/v1/sign",
+        &json!({"key": "mem:ed", "data": "", "params": {"prehashed": true}}),
+    );
+    assert_eq!(ed.status, 400, "{}", ed.body);
+    assert_eq!(ed.body["error"]["param"], "prehashed");
+}
+
+#[test]
 fn sign_errors_are_json_and_never_prompt() {
     let (ctx, io) = console();
     let addr = started(&ctx, "api start :0");

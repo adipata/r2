@@ -66,6 +66,29 @@ pub(crate) fn mgf_hash_param(params: &Params, hash_name: &str) -> Result<String>
     param_choice(params, "mgf_hash", &HASH_NAMES, hash_name)
 }
 
+/// The EVP digest of a member of HASH_NAMES, for `PkeyCtx` (prehashed signatures, §5.9).
+pub(crate) fn md(name: &str) -> &'static openssl::md::MdRef {
+    use openssl::md::Md;
+    match name {
+        "sha1" => Md::sha1(),
+        "sha224" => Md::sha224(),
+        "sha384" => Md::sha384(),
+        "sha512" => Md::sha512(),
+        _ => Md::sha256(),
+    }
+}
+
+/// §5.9 `prehashed`: Some(hash name) when the payload is the digest itself (its length is
+/// checked against the hash), None when the provider hashes the payload.
+pub(crate) fn prehashed(params: &Params, data: &[u8]) -> Result<Option<String>> {
+    if !r2_core::params::param_bool(params, "prehashed", false)? {
+        return Ok(None);
+    }
+    let name = hash_param(params)?;
+    r2_core::params::check_prehashed(&name, digest(&name).1, data.len())?;
+    Ok(Some(name))
+}
+
 /// RSA-OAEP parameters (c2 `_oaep_padding`): (hash, mgf_hash, label).
 pub(crate) struct Oaep {
     pub(crate) hash: MessageDigest,
@@ -87,6 +110,8 @@ pub(crate) fn oaep_params(params: &Params) -> Result<Oaep> {
 /// RSA-PSS parameters (c2 `_pss_padding`), the §4.6 salt_len sentinels resolved HERE:
 /// absent → digest length; -1 → ceil(bits/8) − hLen − 2; other negatives → Param.
 pub(crate) struct Pss {
+    pub(crate) hash_name: String,
+    pub(crate) mgf_name: String,
     pub(crate) hash: MessageDigest,
     pub(crate) mgf: MessageDigest,
     pub(crate) salt_len: i64,
@@ -116,6 +141,8 @@ pub(crate) fn pss_params(params: &Params, key_size_bits: u32) -> Result<Pss> {
         hash,
         mgf: digest(&mgf_name).0,
         salt_len,
+        hash_name,
+        mgf_name,
     })
 }
 

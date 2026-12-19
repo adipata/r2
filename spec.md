@@ -3123,6 +3123,14 @@ pub fn param_int(params: &Params, name: &str, default: i64) -> Result<i64> { .. 
 /// Param "parameter '{name}' must be a string" (param_name = name). Pkcs11Provider and
 /// FakeProvider read string builtin params (hash, mgf_hash, padding, kdf) through it.
 pub fn param_str<'a>(params: &'a Params, name: &str, default: &'a str) -> Result<&'a str> { .. }
+/// r2 addition (§5.9 `prehashed`, §11 D40): absent → `default`; `Bool(b)` → b; `Str(s)`/
+/// `Enum(s)` → the resolver's boolean words (true/false/yes/no/on/off/1/0, any case);
+/// anything else → Param "parameter '{name}' must be a boolean" (param_name = name).
+pub fn param_bool(params: &Params, name: &str, default: bool) -> Result<bool> { .. }
+/// r2 addition (§5.9): `data_len != digest_size` → Param "prehashed data must be a {hash}
+/// digest ({size} bytes), got {len} bytes" (param_name "prehashed", hint "send the digest
+/// itself, or drop prehashed to let r2 hash the data").
+pub fn check_prehashed(hash_name: &str, digest_size: usize, data_len: usize) -> Result<()> { .. }
 /// c2 memory `_param_choice`/`_validate_choice`: absent → `default`; else the value's text
 /// (`Str`/`Enum` verbatim, `Int` decimal, `Bool` `text::py_bool`, `Bytes`
 /// `text::py_bytes_repr`, `KeyRef` its `key_ref.display()` — unreachable in practice,
@@ -3473,6 +3481,7 @@ clears it, §4.6.2). Shared param lists:
 - **OAEP**: `hash:ENUM "Hash algorithm" opt="sha256" {sha1,sha256,sha384,sha512}`; `mgf_hash:ENUM "MGF1 hash algorithm (defaults to hash)" from=hash {sha1,sha256,sha384,sha512}`; `label:BYTES "OAEP label (empty for none)" opt=b""`
 - **SIGNHASH**: `hash:ENUM "Hash algorithm" opt="sha256" {sha1,sha224,sha256,sha384,sha512}`
 - **PSS**: SIGNHASH; `mgf_hash:ENUM "MGF1 hash algorithm (defaults to hash)" from=hash {sha1,sha224,sha256,sha384,sha512}`; `salt_len:INT "Salt length in bytes (empty = digest length, -1 = maximum)" opt=None` (absent → digest length; -1 → provider resolves ceil(bits/8) − hLen − 2)
+- **PREHASHED** (r2 addition, §5.9, §11 D40): `prehashed:BOOL "Data is already the digest (true = sign it as is)" opt=false`, always the last parameter
 - **ECDH**: `peer:BYTES "Peer public key (SPKI DER or raw point 0x04||X||Y)" req`; `kdf:ENUM "KDF applied to the shared secret" opt="null" {null,sha1,sha256,sha384,sha512}`; `shared_data:BYTES "KDF shared data (empty for none)" opt=b""`; `out_len:INT "Output length in bytes (0 = curve size)" opt=0`
 - **X25519**: `peer:BYTES "Peer public key (SPKI DER or raw 32-byte u-coordinate)" req`
 - **X448**: `peer:BYTES "Peer public key (SPKI DER or raw 56-byte u-coordinate)" req`
@@ -3501,14 +3510,14 @@ PUB = {PUBLIC, CERTIFICATE}, PRIV∪PUBK = {PRIVATE, PUBLIC}.
 | 16 | rsa.decrypt.pkcs1 | decrypt | rsa | PRIV | RSA-PKCS1 | pkcs1 | RSA PKCS#1 v1.5 decryption | — |
 | 17 | rsa.encrypt.raw | encrypt | rsa | PUB | RSA-RAW | raw | Raw RSA (textbook) encryption — input left-padded to modulus length | — |
 | 18 | rsa.decrypt.raw | decrypt | rsa | PRIV∪PUBK | RSA-RAW | raw | Raw RSA (textbook) decryption — input left-padded to modulus length | — |
-| 19 | rsa.sign.pkcs1 | sign | rsa | PRIV | RSA-PKCS1 | pkcs1 | RSA PKCS#1 v1.5 signature | SIGNHASH |
-| 20 | rsa.verify.pkcs1 | verify | rsa | PUB | RSA-PKCS1 | pkcs1 | RSA PKCS#1 v1.5 signature verification | SIGNHASH |
-| 21 | rsa.sign.pss | sign | rsa | PRIV | RSA-PSS | pss | RSA-PSS signature | PSS |
-| 22 | rsa.verify.pss | verify | rsa | PUB | RSA-PSS | pss | RSA-PSS signature verification | PSS |
+| 19 | rsa.sign.pkcs1 | sign | rsa | PRIV | RSA-PKCS1 | pkcs1 | RSA PKCS#1 v1.5 signature | SIGNHASH, PREHASHED |
+| 20 | rsa.verify.pkcs1 | verify | rsa | PUB | RSA-PKCS1 | pkcs1 | RSA PKCS#1 v1.5 signature verification | SIGNHASH, PREHASHED |
+| 21 | rsa.sign.pss | sign | rsa | PRIV | RSA-PSS | pss | RSA-PSS signature | PSS, PREHASHED |
+| 22 | rsa.verify.pss | verify | rsa | PUB | RSA-PSS | pss | RSA-PSS signature verification | PSS, PREHASHED |
 | 23 | rsa.sign.raw | sign | rsa | PRIV | RSA-RAW | raw | Raw RSA signature — caller supplies the padded block | — |
 | 24 | rsa.verify.raw | verify | rsa | PUB | RSA-RAW | raw | Raw RSA signature verification — caller supplies the padded block | — |
-| 25 | ec.sign.ecdsa | sign | ec | PRIV | ECDSA | ecdsa | ECDSA signature (canonical fixed-width r\|\|s) | SIGNHASH |
-| 26 | ec.verify.ecdsa | verify | ec | PUB | ECDSA | ecdsa | ECDSA signature verification | SIGNHASH |
+| 25 | ec.sign.ecdsa | sign | ec | PRIV | ECDSA | ecdsa | ECDSA signature (canonical fixed-width r\|\|s) | SIGNHASH, PREHASHED |
+| 26 | ec.verify.ecdsa | verify | ec | PUB | ECDSA | ecdsa | ECDSA signature verification | SIGNHASH, PREHASHED |
 | 27 | ec.sign.eddsa | sign | ec-edwards | PRIV | EDDSA | eddsa | EdDSA signature (Ed25519/Ed448, raw) | — |
 | 28 | ec.verify.eddsa | verify | ec-edwards | PUB | EDDSA | eddsa | EdDSA signature verification | — |
 | 29 | ec.derive.ecdh | derive | ec | PRIV | ECDH | ecdh | ECDH key agreement | ECDH |
@@ -7127,6 +7136,19 @@ build-specific source paths and line numbers (§11 D11).
 | ECDSA | `Signer::new(md, &pkey)` → DER, converted to canonical r‖s (`r2-core::der`: `Sequence { r: UintRef, s: UintRef }`, identical to OpenSSL `EcdsaSig` and pyca `encode_dss_signature`) | prefer `Mechanism::EcdsaSha{1,224,256,384,512}` (token hashes) → r‖s native; tokens with only bare `CKM_ECDSA` (`Mechanism::Ecdsa`): hash locally, sign the digest | canonical format r‖s everywhere (§4.6); conversion at the provider boundary only. SoftHSM 2.6.1 has no `CKM_ECDSA_SHA*` (hash-locally path); 2.7.0 has them |
 | EDDSA | `Signer::new_without_digest(&pkey)` + `sign_oneshot_to_vec(data)` (pure; streaming `update` is unsupported by OpenSSL for EdDSA); verify `verify_oneshot` | `CKM_EDDSA` [S]: `Mechanism::Eddsa(EddsaParams::new(EddsaSignatureScheme::Pure))` (NULL params) for Ed25519, `EddsaSignatureScheme::Ed448(&[])` (`CK_EDDSA_PARAMS { phFlag = 0, empty context }`) for Ed448; **[U]** old SoftHSM (2.5.x) exposed a vendor-defined id — the advisory probe ids `0x80000C03`, `0x80000C02` (Thales/SafeNet Luna `CKM_EDDSA`/`CKM_EDDSA_NACL`) map to `EDDSA` only when the token lists them (no specific vendor constant is specced; absent → op hidden), invoked through `VendorDefinedMechanism` | raw signatures both sides (64 B Ed25519 / 114 B Ed448; RFC 8032 KATs byte-identical, S0) |
 
+**`prehashed` (r2 addition, §11 D40).** RSA-PKCS1, RSA-PSS and ECDSA (rows 19–22 and
+25–26 of §4.6.6) take the optional BOOL parameter `prehashed` (default false), on sign and
+on verify. When true, the payload is the digest itself: its length must be that of the
+`hash` parameter (`params::check_prehashed`, a Param error otherwise) and no provider
+hashes it. Memory: `PkeyCtx` `sign`/`verify` over the digest with `set_signature_md(hash)`
+(RSA; PSS also `set_rsa_mgf1_md` and the salt length) or with no digest setting (ECDSA).
+PKCS#11: always the bare mechanism, never a combined one: `CKM_RSA_PKCS` over the
+DigestInfo of the digest, `CKM_RSA_PKCS_PSS` (same `PkcsPssParams`) over the digest,
+`CKM_ECDSA` over the digest; a token that lacks the bare mechanism refuses with
+UnsupportedOperation. A prehashed signature is byte-compatible with one made over the
+message with the same parameters, so either side may hash. EdDSA and the MACs have no
+such parameter (Ed25519 signs the message; a prehash variant would be another algorithm).
+
 MAC verify on providers lacking `C_Verify` for the CKM: compute the MAC and compare with
 `r2_core::ct_eq` (`a.len() == b.len() && openssl::memcmp::eq(a, b)` — constant-time;
 `memcmp::eq` alone panics on a length mismatch, unlike `hmac.compare_digest`), same result
@@ -7775,7 +7797,8 @@ connection, `Connection: close` on every answer, JSON bodies, `Content-Length` o
   may be omitted when exactly one sign operation is available for the key; `params` go
   through `ParamResolver` over an IO that never prompts; `encoding` is `base64` (default)
   or `hex` and applies to `data` and to the answer's `signature`. Answer `{key, mechanism,
-  encoding, signature}`. As in the console, the provider hashes `data` itself.
+  encoding, signature}`. As in the console, the provider hashes `data` itself, unless the
+  mechanism's `prehashed` parameter says `data` is the digest (§5.9).
 - `POST /v1/verify` — the same body plus `signature`; a private-key or bare key-pair
   reference verifies with its public half (`public_half_for_verify`, §5.1). Answer `{key,
   mechanism, valid}`; a signature that does not verify is `200` with `valid: false`.
@@ -9444,6 +9467,25 @@ one OpenSSL's `X509` decoder accepts). Verified by R6 x509build tests
   simplest shared transport.
 - *Verified by*: r2-console `tests::api_cmd::*` (the command, the checks before routing,
   the three endpoints over a loopback socket with the memory provider, the HTTP subset).
+
+**D40 — `prehashed`: sign and verify a digest the caller computed (r2 addition; user decision 2026-12-19).**
+- *Description*: c2@408d6f2 always hashed the payload of RSA-PKCS1, RSA-PSS and ECDSA
+  itself. r2 adds the optional BOOL parameter `prehashed` (default false) to
+  `rsa.sign.pkcs1`, `rsa.sign.pss`, `ec.sign.ecdsa` and their verify mirrors: when true the
+  payload is the digest of the `hash` parameter and is signed or verified as it is, in the
+  console (`sign k ecdsa prehashed=yes <digest>`) and in the HTTP API (§5.9, §5.21).
+  §4 changes (§4.11; affected merged loops: R1, R3, R4, R5b — additions only, no signature
+  changed): `r2_core::params::{param_bool, check_prehashed}` (§4.4); the PREHASHED param
+  list on rows 19–22 and 25–26 (§4.6.6), built by `model::build::{flag, prehashed}`.
+  No new dependency, crate edge or `unsafe` site.
+- *Reason*: a client such as enctree may hold only the hash of what it signs, or sign
+  content too large to send; a prehashed signature is the same signature.
+- *Verified by*: r2-memory `memory_prehashed::*` (every hash, both directions, OpenSSL
+  cross-check, digest length errors); r2-pkcs11 `tests::verbs::
+  prehashed_signs_the_digest_with_the_bare_mechanism` and, on SoftHSM,
+  `softhsm_prehashed_signatures_are_signatures_over_the_message`; r2-console
+  `tests::api_cmd::a_digest_is_signed_as_it_is_with_prehashed`; r2-ops `ops_model` /
+  `params` (table rows, default).
 
 **Resolved without deviation** (recorded so they are not mistaken for gaps):
 

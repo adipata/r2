@@ -231,6 +231,40 @@ pub fn param_int(params: &Params, name: &str, default: i64) -> Result<i64> {
         ),
     }
 }
+/// A boolean builtin param (r2 addition, §5.9 `prehashed`): absent → `default`; `Bool(b)` →
+/// b; `Str(s)`/`Enum(s)` → the resolver's boolean words (true/false/yes/no/on/off/1/0,
+/// case-insensitive); anything else → Param "parameter '{name}' must be a boolean"
+/// (param_name = name).
+pub fn param_bool(params: &Params, name: &str, default: bool) -> Result<bool> {
+    let invalid = || ConsoleError::param(format!("parameter '{name}' must be a boolean"), name);
+    match params.get(name) {
+        None => Ok(default),
+        Some(ParamValue::Bool(flag)) => Ok(*flag),
+        Some(ParamValue::Str(text) | ParamValue::Enum(text)) => {
+            match text.to_ascii_lowercase().as_str() {
+                "true" | "yes" | "on" | "1" => Ok(true),
+                "false" | "no" | "off" | "0" => Ok(false),
+                _ => Err(invalid()),
+            }
+        }
+        Some(_) => Err(invalid()),
+    }
+}
+/// §5.9 `prehashed=true`: the payload of sign/verify is the digest itself and must have
+/// the length of the selected hash, else Param "prehashed data must be a {hash} digest
+/// ({size} bytes), got {len} bytes" (param_name "prehashed").
+pub fn check_prehashed(hash_name: &str, digest_size: usize, data_len: usize) -> Result<()> {
+    if data_len == digest_size {
+        return Ok(());
+    }
+    Err(ConsoleError::param(
+        format!(
+            "prehashed data must be a {hash_name} digest ({digest_size} bytes), got {data_len} bytes"
+        ),
+        "prehashed",
+    )
+    .with_hint("send the digest itself, or drop prehashed to let r2 hash the data"))
+}
 /// c2 pkcs11 `_param_str`: absent → `default`; `Str(s)`/`Enum(s)` → s; anything else →
 /// Param "parameter '{name}' must be a string" (param_name = name). Pkcs11Provider and
 /// FakeProvider read string builtin params (hash, mgf_hash, padding, kdf) through it.

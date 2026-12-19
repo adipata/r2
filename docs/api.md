@@ -256,10 +256,28 @@ Content-Length: 89
 | `encoding` | The encoding of `signature`. |
 | `signature` | The signature or MAC bytes. |
 
-**r2 hashes the data itself.** `data` is the message (for example the DER bytes of a
-`tbsCertificate`, a COSE `Sig_structure`, or the JWS signing input), not its hash. The
-mechanism's `hash` parameter selects the hash function. Signing a hash that the client
-computed is not available in `v1`.
+**`data` is normally the message**, not its hash (for example the DER bytes of a
+`tbsCertificate`, a COSE `Sig_structure`, or the JWS signing input): r2 hashes it with the
+function the mechanism's `hash` parameter names.
+
+**To sign a hash the client already computed**, set the parameter `prehashed` to `true`
+and send the digest as `data`:
+
+```json
+{
+  "key": "prodhsm:ca-key",
+  "mechanism": "ecdsa",
+  "params": { "hash": "sha256", "prehashed": true },
+  "encoding": "hex",
+  "data": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+}
+```
+
+`hash` must still name the function that produced the digest, and `data` must have
+exactly its length (20, 28, 32, 48 or 64 bytes), otherwise the answer is `400 param` with
+`error.param` = `prehashed`. The result is the same signature as signing the message, so
+it verifies either way. `prehashed` exists for `pkcs1`, `pss` and `ecdsa`. Ed25519 and
+Ed448 sign the message itself and cannot take a hash, and neither can the MACs.
 
 ### Key references
 
@@ -294,7 +312,8 @@ The request body has the fields of `POST /v1/sign` plus:
 `key` may name a public key, a certificate (its public key is used), a secret key (for a
 MAC), or a private key or bare key-pair reference, in which case r2 verifies with the
 public half stored beside it. `mechanism` and `params` must be the ones the signature was
-made with.
+made with, except `prehashed`, which only says whether `data` is the message or its
+digest.
 
 ```
 POST /v1/verify HTTP/1.1
@@ -324,10 +343,10 @@ provider offers for each key type). Sign and verify share them.
 
 | Key | `mechanism` | Parameters | Signature format |
 |---|---|---|---|
-| RSA | `pkcs1` | `hash`: `sha1`, `sha224`, `sha256` (default), `sha384`, `sha512` | RSASSA-PKCS1-v1_5, as long as the modulus. |
-| RSA | `pss` | `hash` as above (default `sha256`); `mgf_hash` (default: same as `hash`); `salt_len` in bytes (default: the hash length; `-1` = the maximum) | RSASSA-PSS, as long as the modulus. |
+| RSA | `pkcs1` | `hash`: `sha1`, `sha224`, `sha256` (default), `sha384`, `sha512`; `prehashed` (default `false`) | RSASSA-PKCS1-v1_5, as long as the modulus. |
+| RSA | `pss` | `hash` as above (default `sha256`); `mgf_hash` (default: same as `hash`); `salt_len` in bytes (default: the hash length; `-1` = the maximum); `prehashed` (default `false`) | RSASSA-PSS, as long as the modulus. |
 | RSA | `raw` | none | Raw RSA: `data` is the complete padded block, at most as long as the modulus. The client does the padding. |
-| EC (P-256, P-384, P-521, …) | `ecdsa` | `hash` as above (default `sha256`) | **`r` followed by `s`**, each as wide as the curve (64 bytes for P-256, 96 for P-384, 132 for P-521). Not DER. |
+| EC (P-256, P-384, P-521, …) | `ecdsa` | `hash` as above (default `sha256`); `prehashed` (default `false`) | **`r` followed by `s`**, each as wide as the curve (64 bytes for P-256, 96 for P-384, 132 for P-521). Not DER. |
 | Ed25519, Ed448 | `eddsa` | none | The raw EdDSA signature (64 or 114 bytes) over the message. |
 | Generic secret | `hmac` | `hash` as above (default `sha256`); `mac_len` in bytes (default: the full hash length) | The MAC. |
 | AES | `cmac` | `mac_len` in bytes (default 16) | The MAC. |
@@ -335,6 +354,9 @@ provider offers for each key type). Sign and verify share them.
 
 Notes for clients:
 
+- **`prehashed`** is a boolean (`true`, or the text `"yes"`): `data` is then the digest
+  named by `hash` and is signed or verified as it is. See
+  [`POST /v1/sign`](#post-v1sign). Verify accepts it too, with the digest as `data`.
 - **ECDSA signatures are `r || s`.** JOSE (`ES256`, `ES384`, `ES512`) and COSE use exactly
   this form. X.509 and CMS need the DER form `SEQUENCE { INTEGER r, INTEGER s }`: split
   the signature in two halves and encode each as an unsigned big-endian INTEGER. For
@@ -359,8 +381,8 @@ Notes for clients:
    and wait at least 30 seconds for the response.
 3. Send no `Origin` header, and connect by IP address or `localhost` when no key is used.
 4. Call `GET /v1/keys`, let the user choose an entry, and keep its `ref`.
-5. Send the message bytes (not a hash) to `POST /v1/sign` with the mechanism and the
-   `hash` parameter that the target format requires.
+5. Send the message bytes to `POST /v1/sign` with the mechanism and the `hash` parameter
+   that the target format requires, or send the digest with `prehashed: true`.
 6. Convert an ECDSA signature to DER when the target format wants DER.
 7. On an error, show `error.message` and `error.hint`. On `409 not_logged_in`, tell the
    user to log in at the r2 console. On `401`, ask for the API key again.

@@ -164,10 +164,24 @@ fn digest_info_prefix(hash_name: &str) -> &'static [u8] {
 
 /// DER DigestInfo(hash, digest(data)) for the CKM_RSA_PKCS fallback (§5.9).
 pub(crate) fn digest_info(hash_name: &str, data: &[u8]) -> Result<Vec<u8>> {
-    let digest = digest(hash_name, data)?;
+    Ok(digest_info_of(hash_name, &digest(hash_name, data)?))
+}
+
+/// The DER DigestInfo of a digest the caller already holds (§5.9 `prehashed`).
+pub(crate) fn digest_info_of(hash_name: &str, digest: &[u8]) -> Vec<u8> {
     let mut out = digest_info_prefix(hash_name).to_vec();
-    out.extend_from_slice(&digest);
-    Ok(out)
+    out.extend_from_slice(digest);
+    out
+}
+
+/// §5.9 `prehashed`: true when the payload is the digest itself; its length is checked
+/// against the selected hash.
+pub(crate) fn prehashed(params: &Params, hash_name: &str, data: &[u8]) -> Result<bool> {
+    if !r2_core::params::param_bool(params, "prehashed", false)? {
+        return Ok(false);
+    }
+    r2_core::params::check_prehashed(hash_name, digest_size(hash_name)?, data.len())?;
+    Ok(true)
 }
 
 /// A numeric mechanism field outside `CK_ULONG` → the token's CKR_MECHANISM_PARAM_INVALID.

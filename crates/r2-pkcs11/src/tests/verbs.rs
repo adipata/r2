@@ -1283,6 +1283,108 @@ fn pss_resolves_the_salt_and_prefers_the_combined_ckm() {
     assert_eq!(err.param_name(), Some("salt_len"));
 }
 
+/// §5.9 `prehashed` (r2 addition): the digest goes to the bare mechanism as it is, also on
+/// a token that lists the combined hash-and-sign mechanisms. (FakeBackend signatures depend
+/// on the mechanism code and the payload, so equal bytes mean the same C_Sign call; the
+/// SoftHSM suite checks the signatures themselves.)
+#[test]
+fn prehashed_signs_the_digest_with_the_bare_mechanism() {
+    let (backend, provider) = logged_in();
+    let digest = openssl::sha::sha256(b"data");
+    let yes = || r2_core::params::ParamValue::Bool(true);
+
+    let private = ec_private(&provider, "ec-pre", Curve::P256);
+    let public = provider
+        .find_key(&sel("ec-pre").with_class(Some(KeyClass::Public)))
+        .unwrap();
+    let ecdsa_pre = mech(
+        "ECDSA",
+        vec![("hash", penum("sha256")), ("prehashed", yes())],
+    );
+    let sig = provider.sign(&private, &ecdsa_pre, &digest).unwrap();
+    assert_eq!(last_ckm(&backend), CKM_ECDSA);
+    let direct = backend
+        .sign(
+            &MechSpec::Plain { ckm: CKM_ECDSA },
+            private.handle.unwrap(),
+            &digest,
+        )
+        .unwrap();
+    assert_eq!(sig, direct);
+    assert!(provider.verify(&public, &ecdsa_pre, &digest, &sig).unwrap());
+    assert_eq!(last_ckm(&backend), CKM_ECDSA);
+
+    let (rsa_private, rsa_public) = rsa_pair(&provider, "rsa-pre");
+    let pkcs1_pre = mech(
+        "RSA-PKCS1",
+        vec![("hash", penum("sha256")), ("prehashed", yes())],
+    );
+    let sig = provider.sign(&rsa_private, &pkcs1_pre, &digest).unwrap();
+    assert_eq!(last_ckm(&backend), CKM_RSA_PKCS);
+    // the payload is the DigestInfo of that digest: what the hashing fallback sends
+    let info = crate::mechanisms::digest_info("sha256", b"data").unwrap();
+    let direct = backend
+        .sign(
+            &MechSpec::Plain { ckm: CKM_RSA_PKCS },
+            rsa_private.handle.unwrap(),
+            &info,
+        )
+        .unwrap();
+    assert_eq!(sig, direct);
+    assert!(
+        provider
+            .verify(&rsa_public, &pkcs1_pre, &digest, &sig)
+            .unwrap()
+    );
+    assert_eq!(last_ckm(&backend), CKM_RSA_PKCS);
+
+    // sha256 PSS is combined on this token; prehashed still takes the bare mechanism
+    let pss_pre = mech(
+        "RSA-PSS",
+        vec![("hash", penum("sha256")), ("prehashed", yes())],
+    );
+    let sig = provider.sign(&rsa_private, &pss_pre, &digest).unwrap();
+    assert_eq!(
+        backend.last_mechanism(),
+        Some(MechSpec::Pss {
+            ckm: CKM_RSA_PKCS_PSS,
+            hash_ckm: 0x250,
+            mgf: 2,
+            salt_len: 32
+        })
+    );
+    assert!(
+        provider
+            .verify(&rsa_public, &pss_pre, &digest, &sig)
+            .unwrap()
+    );
+    // sha512 is not combined: hashing locally and prehashed are the same call
+    let sha512 = openssl::sha::sha512(b"data");
+    let pss512 = mech("RSA-PSS", vec![("hash", penum("sha512"))]);
+    let pss512_pre = mech(
+        "RSA-PSS",
+        vec![("hash", penum("sha512")), ("prehashed", yes())],
+    );
+    assert_eq!(
+        provider.sign(&rsa_private, &pss512_pre, &sha512).unwrap(),
+        provider.sign(&rsa_private, &pss512, b"data").unwrap()
+    );
+
+    // the payload must be a digest of the selected hash
+    for (key, mech) in [
+        (&private, &ecdsa_pre),
+        (&rsa_private, &pkcs1_pre),
+        (&rsa_private, &pss_pre),
+    ] {
+        let err = provider.sign(key, mech, b"data").unwrap_err();
+        assert_eq!(err.param_name(), Some("prehashed"));
+        assert_eq!(
+            err.message,
+            "prehashed data must be a sha256 digest (32 bytes), got 4 bytes"
+        );
+    }
+}
+
 #[test]
 fn eddsa_uses_the_listed_ckm_and_ed448_params() {
     let (backend, provider) = logged_in();
